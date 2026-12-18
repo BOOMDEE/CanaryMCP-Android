@@ -132,6 +132,12 @@ private fun CanaryHome() {
     var githubLogin by rememberSaveable { mutableStateOf(settings.getString("github_login", "") ?: "") }
     var mcpTokenExpiresAt by rememberSaveable { mutableStateOf(settings.getString("mcp_token_expires_at", "") ?: "") }
     var githubPat by remember { mutableStateOf("") }
+    var voidProvider by remember { mutableStateOf<CloudApi.VoidNexusProvider?>(null) }
+    var voidSessionId by remember { mutableStateOf("") }
+    var voidPairingMode by remember { mutableStateOf(false) }
+    var voidStatus by remember { mutableStateOf<CloudApi.VoidNexusStatus?>(null) }
+    var showVoidConfirm by remember { mutableStateOf(false) }
+    var voidConfirmBusy by remember { mutableStateOf(false) }
     var oauthSessionId by rememberSaveable { mutableStateOf("") }
     var isBusy by remember { mutableStateOf(false) }
     var askRevoke by remember { mutableStateOf(false) }
@@ -387,7 +393,8 @@ private fun CanaryHome() {
         }
     }
 
-    LaunchedEffect(refreshCounter, paired) {
+    LaunchedEffect(refreshCounter, paired, workerUrl) {
+        voidProvider = runCatching { CloudApi(workerUrl).voidNexusProvider() }.getOrNull()
         if (locationEnabled && !hasAnyLocationPermission(context)) {
             locationEnabled = false
             settings.edit().putBoolean("share_location", false).apply()
@@ -455,6 +462,43 @@ private fun CanaryHome() {
 
     fun saveConsent(key: String, value: Boolean) {
         settings.edit().putBoolean(key, value).apply()
+    }
+
+    fun openVoidAuthorization(start: CloudApi.VoidNexusStart, pairing: Boolean) {
+        voidSessionId = start.sessionId
+        voidPairingMode = pairing
+        voidStatus = null
+        voidConfirmBusy = false
+        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(start.authorizationUrl))) }
+            .onFailure { voidSessionId = ""; scope.launch { snackbars.showSnackbar("无法打开 VoidID 登录页面。") } }
+    }
+
+    fun startVoidPair() {
+        if (isBusy || voidProvider == null || voidSessionId.isNotBlank()) return
+        if (pairingSecret.isBlank()) { scope.launch { snackbars.showSnackbar("使用 VoidID 登录仍需要先填写配对密钥。") }; return }
+        isBusy = true
+        scope.launch {
+            try { openVoidAuthorization(CloudApi(workerUrl).voidNexusPairStart(pairingSecret, deviceLabel.ifBlank { "Android 手机" }), true) }
+            catch (_: Exception) { snackbars.showSnackbar("VoidID 登录暂时不可用，请稍后重试。") }
+            finally { isBusy = false }
+        }
+    }
+
+    fun startVoidLink() {
+        if (isBusy || voidProvider == null || voidSessionId.isNotBlank()) return
+        val pat = githubPat.trim()
+        val token = tokenStore.readDeviceToken()
+        if (pat.isBlank() || token == null) { scope.launch { snackbars.showSnackbar("请先粘贴已绑定 GitHub 账号的 PAT。") }; return }
+        githubPat = ""
+        isBusy = true
+        scope.launch {
+            try {
+                val api = CloudApi(workerUrl, token)
+                val reauth = api.voidNexusReauth(pat)
+                openVoidAuthorization(api.voidNexusLinkStart(reauth), false)
+            } catch (_: Exception) { snackbars.showSnackbar("GitHub 重新认证或 VoidID 登录失败，请重试。") }
+            finally { githubPat = ""; isBusy = false }
+        }
     }
 
     fun submitGitHubPat(
@@ -568,6 +612,30 @@ private fun CanaryHome() {
                 snackbars.showSnackbar("已批准该 OAuth 会话；浏览器将继续完成 GitHub 授权。")
             } catch (_: Exception) {
                 snackbars.showSnackbar("OAuth 会话批准失败或已过期。")
+            }
+        }
+    }
+
+    LaunchedEffect(voidSessionId, lifecycleOwner, workerUrl) {
+        if (voidSessionId.isNotBlank()) {
+            val deadline = android.os.SystemClock.elapsedRealtime() + 5 * 60_000L
+            while (isActive && android.os.SystemClock.elapsedRealtime() < deadline) {
+                if (voidSessionId.isBlank() || voidStatus?.status == "authenticated") return@LaunchedEffect
+                if (!lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) { delay(500L); continue }
+                val session = voidSessionId
+                runCatching { CloudApi(workerUrl).voidNexusStatus(session) }.onSuccess { status ->
+                    voidStatus = status
+                    when (status.status) {
+                        "authenticated" -> { showVoidConfirm = true; return@onSuccess }
+                        "unlinked" -> { voidSessionId = ""; scope.launch { snackbars.showSnackbar("此 VoidID 尚未绑定 GitHub owner；请先在已配对设备上绑定。") }; return@onSuccess }
+                        "error" -> { voidSessionId = ""; scope.launch { snackbars.showSnackbar("VoidID 登录未完成，请重新开始。") }; return@onSuccess }
+                    }
+                }
+                delay(2_000L)
+            }
+            if (voidSessionId.isNotBlank() && voidStatus?.status != "authenticated") {
+                voidSessionId = ""
+                snackbars.showSnackbar("VoidID 登录会话已超时，请重新开始。")
             }
         }
     }
@@ -714,6 +782,14 @@ private fun CanaryHome() {
                     enabled = !isBusy && githubPat.isNotBlank(),
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text(if (isBusy) "正在验证 PAT…" else "验证 PAT 并配对设备") }
+                if (voidProvider != null) {
+                    OutlinedButton(
+                        onClick = { startVoidPair() },
+                        enabled = !isBusy && voidSessionId.isBlank(),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("使用 VoidID 登录") }
+                    Text("如果该 VoidID 尚未绑定 GitHub，请先用 GitHub PAT 配对；已绑定后才能创建此设备。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             } else {
                 Card(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -752,6 +828,11 @@ private fun CanaryHome() {
                             ) { Text(if (isBusy) "正在验证 PAT…" else "验证 PAT 并认领旧设备") }
                         } else {
                             Text("GitHub 已验证：@${githubLogin.ifBlank { "已绑定账号" }}", style = MaterialTheme.typography.bodySmall)
+                            if (voidProvider != null) {
+                                OutlinedButton(onClick = { startVoidLink() }, enabled = !isBusy && voidSessionId.isBlank() && githubPat.isNotBlank(), modifier = Modifier.fillMaxWidth()) {
+                                    Text(if (isBusy) "正在启动 VoidID 登录…" else "绑定 VoidID（需先填写 GitHub PAT）")
+                                }
+                            }
                             Button(
                                 onClick = {
                                     val token = tokenStore.readDeviceToken()
@@ -1256,6 +1337,61 @@ private fun CanaryHome() {
             }
             Spacer(Modifier.height(16.dp))
         }
+    }
+
+    if (showVoidConfirm && voidStatus != null) {
+        val status = voidStatus!!
+        AlertDialog(
+            onDismissRequest = { },
+            title = { Text(if (voidPairingMode) "确认使用 VoidID 配对设备" else "确认绑定 VoidID") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("VoidID subject：${status.subject ?: "未提供"}")
+                    Text("VoidID 邮箱：${status.email ?: "未提供"}")
+                    Text("GitHub：@${status.githubLogin ?: githubLogin.ifBlank { "未提供" }}")
+                    Text("邮箱仅供你核对，绝不用于匹配或合并身份。只有点按确认才会关联；取消不会改变任何绑定。", style = MaterialTheme.typography.bodySmall)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (voidConfirmBusy) return@TextButton
+                    voidConfirmBusy = true
+                    val session = voidSessionId
+                    val secret = if (voidPairingMode) pairingSecret else null
+                    scope.launch {
+                        try {
+                            val response = CloudApi(workerUrl, tokenStore.readDeviceToken()).voidNexusConfirm(session, true, secret)
+                            if (voidPairingMode) {
+                                val newToken = response.optString("deviceToken").takeIf { it.isNotBlank() } ?: throw IllegalStateException("Worker 未返回设备令牌。")
+                                val newId = response.optString("deviceId").takeIf { it.isNotBlank() } ?: throw IllegalStateException("Worker 未返回设备 ID。")
+                                tokenStore.saveDeviceToken(newToken)
+                                tokenStore.clearMcpToken()
+                                deviceId = newId
+                                githubLogin = response.optJSONObject("githubUser")?.optString("login").orEmpty()
+                                githubLinked = true
+                                paired = true
+                                settings.edit().putString("device_id", newId).putString("github_login", githubLogin).putBoolean("github_linked", true).remove("mcp_token_expires_at").apply()
+                                pairingSecret = ""
+                            }
+                            snackbars.showSnackbar(if (voidPairingMode) "VoidID 已绑定到 GitHub owner，设备已配对。" else "VoidID 已绑定；GitHub owner、设备令牌和 MCP 令牌未改变。")
+                        } catch (_: Exception) { snackbars.showSnackbar("VoidID 绑定确认失败，请重试。") }
+                        finally { showVoidConfirm = false; voidSessionId = ""; voidStatus = null; voidConfirmBusy = false }
+                    }
+                }, enabled = !voidConfirmBusy) { Text(if (voidConfirmBusy) "正在确认…" else "确认关联") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    if (voidConfirmBusy) return@TextButton
+                    voidConfirmBusy = true
+                    val session = voidSessionId
+                    val secret = if (voidPairingMode) pairingSecret else null
+                    scope.launch {
+                        try { runCatching { CloudApi(workerUrl, tokenStore.readDeviceToken()).voidNexusConfirm(session, false, secret) } }
+                        finally { showVoidConfirm = false; voidSessionId = ""; voidStatus = null; voidConfirmBusy = false }
+                    }
+                }, enabled = !voidConfirmBusy) { Text("取消") }
+            },
+        )
     }
 
     if (showPrivacy) {

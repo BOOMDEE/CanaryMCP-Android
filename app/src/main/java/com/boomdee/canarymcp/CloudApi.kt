@@ -24,6 +24,59 @@ data class SyncResult(
 )
 
 class CloudApi(private val baseUrl: String, private val token: String? = null) {
+    data class VoidNexusProvider(val issuer: String, val authorizationEndpoint: String, val tokenEndpoint: String, val userinfoEndpoint: String, val clientId: String, val redirectUri: String, val scopes: List<String>)
+    data class VoidNexusStart(val sessionId: String, val authorizationUrl: String, val expiresAt: String?)
+    data class VoidNexusStatus(val status: String, val subject: String?, val displayName: String?, val email: String?, val githubLogin: String?)
+
+    suspend fun voidNexusProvider(): VoidNexusProvider? = withContext(Dispatchers.IO) {
+        val providers = request("GET", "/v1/auth/providers", requireHttps = true).optJSONArray("providers") ?: return@withContext null
+        for (index in 0 until providers.length()) {
+            val provider = providers.optJSONObject(index) ?: continue
+            if (provider.optString("id") != "voidnexus") continue
+            val issuer = provider.optString("issuer")
+            val authorization = provider.optString("authorizationEndpoint")
+            val tokenEndpoint = provider.optString("tokenEndpoint")
+            val userinfo = provider.optString("userinfoEndpoint")
+            val clientId = provider.optString("clientId")
+            val redirect = provider.optString("redirectUri")
+            if (listOf(issuer, authorization, tokenEndpoint, userinfo, clientId, redirect).any { it.isBlank() } || listOf(issuer, authorization, tokenEndpoint, userinfo, redirect).any { !isHttpsUrl(it) }) return@withContext null
+            val scopes = mutableListOf<String>()
+            provider.optJSONArray("scopes")?.let { array -> for (i in 0 until array.length()) array.optString(i).takeIf { it.isNotBlank() }?.let(scopes::add) }
+            return@withContext VoidNexusProvider(issuer, authorization, tokenEndpoint, userinfo, clientId, redirect, scopes)
+        }
+        null
+    }
+
+    suspend fun voidNexusReauth(githubPat: String): String = withContext(Dispatchers.IO) {
+        request("POST", "/v1/auth/github/reauth", JSONObject().put("githubPat", githubPat), authenticated = true, requireHttps = true)
+            .optString("reauthToken").takeIf { it.isNotBlank() } ?: throw IllegalStateException("Worker 未返回重新认证令牌。")
+    }
+
+    suspend fun voidNexusLinkStart(reauthToken: String): VoidNexusStart = voidNexusStart("/v1/auth/voidnexus/link/start", JSONObject().put("reauthToken", reauthToken), true)
+    suspend fun voidNexusPairStart(pairingSecret: String, label: String): VoidNexusStart = voidNexusStart("/v1/auth/voidnexus/pair/start", JSONObject().put("pairingSecret", pairingSecret).put("label", label), false)
+
+    private suspend fun voidNexusStart(path: String, body: JSONObject, authenticated: Boolean): VoidNexusStart = withContext(Dispatchers.IO) {
+        val response = request("POST", path, body, authenticated = authenticated, requireHttps = true)
+        val sessionId = response.optString("sessionId")
+        val authorizationUrl = response.optString("authorizationUrl")
+        require(Regex("^[0-9a-f-]{36}$", RegexOption.IGNORE_CASE).matches(sessionId) && isHttpsUrl(authorizationUrl)) { "Worker 返回的登录会话无效。" }
+        VoidNexusStart(sessionId, authorizationUrl, response.optString("expiresAt").takeIf { it.isNotBlank() })
+    }
+
+    suspend fun voidNexusStatus(sessionId: String): VoidNexusStatus = withContext(Dispatchers.IO) {
+        require(Regex("^[0-9a-f-]{36}$", RegexOption.IGNORE_CASE).matches(sessionId)) { "登录会话无效。" }
+        val encoded = URLEncoder.encode(sessionId, Charsets.UTF_8.name())
+        val response = request("GET", "/v1/auth/voidnexus/status?sessionId=$encoded", requireHttps = true)
+        val identity = response.optJSONObject("identity")
+        VoidNexusStatus(response.optString("status"), identity?.optString("sub")?.takeIf { it.isNotBlank() }, identity?.optString("displayName")?.takeIf { it.isNotBlank() }, identity?.optString("email")?.takeIf { it.isNotBlank() }, response.optJSONObject("githubUser")?.optString("login")?.takeIf { it.isNotBlank() })
+    }
+
+    suspend fun voidNexusConfirm(sessionId: String, confirmed: Boolean, pairingSecret: String? = null) = withContext(Dispatchers.IO) {
+        val body = JSONObject().put("sessionId", sessionId).put("confirmed", confirmed)
+        pairingSecret?.let { body.put("pairingSecret", it) }
+        request("POST", if (pairingSecret == null) "/v1/auth/voidnexus/link/confirm" else "/v1/auth/voidnexus/pair/confirm", body, authenticated = pairingSecret == null, requireHttps = true)
+    }
+
     data class GitHubAuthResult(
         val status: String,
         val purpose: String?,
@@ -240,6 +293,7 @@ class CloudApi(private val baseUrl: String, private val token: String? = null) {
         }
         val connection = (URL(root + path).openConnection() as HttpURLConnection).apply {
             requestMethod = method
+            instanceFollowRedirects = false
             connectTimeout = 12_000
             readTimeout = 15_000
             useCaches = false
@@ -267,6 +321,12 @@ class CloudApi(private val baseUrl: String, private val token: String? = null) {
                     "invalid_label" -> "设备标签无效，请使用 1–80 个普通字符。"
                     "github_device_flow_disabled" -> "GitHub OAuth App 尚未启用 Device Flow。"
                     "github_authorization_denied" -> "你拒绝了 GitHub 登录授权。"
+                    "identity_not_linked" -> "此 VoidID 尚未绑定 GitHub owner；请先在已配对设备上完成绑定。"
+                    "voidnexus_unavailable" -> "VoidID 服务或 Worker 配置暂不可用；入口会在服务恢复后重新显示。"
+                    "github_reauthentication_required" -> "GitHub 重新认证已过期或已使用，请重新提交当前 owner 的 PAT。"
+                    "github_identity_mismatch" -> "GitHub PAT 与此设备当前绑定的 owner 不一致；未建立绑定。"
+                    "identity_confirmation_expired" -> "VoidID 确认会话已过期或已使用，请重新开始。"
+                    "identity_owner_conflict" -> "此 VoidID 已绑定到另一个 GitHub owner，现有关联未更改。"
                     "github_session_expired" -> "GitHub 登录码已过期，请重新开始。"
                     "github_session_not_found" -> "GitHub 登录会话已失效，请重新开始。"
                     "device_already_linked" -> "此设备已绑定 GitHub 账号；无需重复认领。"
@@ -286,6 +346,11 @@ class CloudApi(private val baseUrl: String, private val token: String? = null) {
             connection.disconnect()
         }
     }
+
+    private fun isHttpsUrl(value: String): Boolean = runCatching {
+        val parsed = URL(value)
+        parsed.protocol == "https" && parsed.userInfo == null && parsed.query == null && parsed.ref == null && parsed.port in listOf(-1, 443)
+    }.getOrDefault(false)
 
     private fun validateWebhookTarget(value: String) {
         val parsed = runCatching { URI(value) }.getOrElse { throw IllegalArgumentException("Webhook 目标必须是 HTTPS 公网域名。") }
