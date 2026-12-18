@@ -79,3 +79,15 @@ cd CanaryMCP-Android
 ```
 
 For a signed Release build, run `./gradlew assembleRelease` with `CANARYMCP_RELEASE_STORE_FILE`, `CANARYMCP_RELEASE_STORE_PASSWORD`, `CANARYMCP_RELEASE_KEY_ALIAS`, and `CANARYMCP_RELEASE_KEY_PASSWORD` configured locally. Never commit the keystore, signing credentials, or APK build outputs. Pairing requires a Worker root URL, pairing secret, and GitHub PAT; submit credentials only to a trusted HTTPS Worker. See the [quick start](https://github.com/BOOMDEE/CanaryMCP/blob/main/docs/en/guide/quickstart.md).
+
+## VoidID / VoidNexus 登录（Android）
+
+Android 仅通过配置的同源 Worker `GET /v1/auth/providers` 探测 VoidNexus；只有响应中存在完整且 HTTPS 的 `id=voidnexus` provider 时才显示入口。Android 不直接请求 VoidNexus 域名，也不会用浏览器 CORS 结果判断可用性。登录浏览器跳转使用 Worker 返回的 HTTPS `authorizationUrl`；App 前台时每 2 秒轮询，后台暂停轮询但保留 5 分钟总会话期限。启动和恢复时会重新探测 provider，失败或配置缺失会隐藏入口。
+
+未配对设备仍必须同时提供 pairing secret 和 GitHub PAT。已配对设备的“绑定 VoidID”会先用既有 GitHub PAT 进行短期 reauth，再启动 VoidNexus 登录；确认对话框显示 VoidID subject、邮箱（如有）和 GitHub `@login`。邮箱只供用户核对，绝不用于匹配或合并身份，只有用户明确确认才关联。取消不会改变绑定。PAT 与 reauth token 仅在内存中短暂使用，不写入 preferences；OIDC access/ID token 保留在 Worker 端，不返回给 App。
+
+## VoidID / VoidNexus sign-in (Android)
+
+The app checks VoidNexus only through the configured same-origin Worker `GET /v1/auth/providers`; the entry is shown only when the response contains a complete HTTPS `id=voidnexus` provider. Android does not call the VoidNexus domain directly or infer availability from browser CORS. Sign-in opens the Worker-provided HTTPS `authorizationUrl`; while the app is foregrounded it polls the Worker status endpoint every two seconds. Polling pauses in the background, with a five-minute total session deadline. Provider availability is checked again on app start/resume; a missing configuration or failed probe hides the entry.
+
+An unpaired device still requires both the pairing secret and GitHub PAT. Linking from a paired device first reauthenticates the existing GitHub owner with a short-lived PAT proof, then opens VoidNexus. The confirmation dialog shows the VoidID subject, email (if supplied), and GitHub `@login`. Email is only a review hint and never matches or merges identities; the link is saved only after explicit confirmation. Cancel leaves the existing binding unchanged. PAT and reauth tokens exist only briefly in memory and are not stored in preferences; OIDC access/ID tokens stay on the Worker and are never returned to the app.

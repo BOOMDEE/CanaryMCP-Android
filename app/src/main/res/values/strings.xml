@@ -2,4 +2,5 @@
     <string name="app_name">CanaryMCP</string>
     <string name="accessibility_service_label">CanaryMCP 远程屏幕读取与操作</string>
     <string name="accessibility_service_description">仅当用户在 App 中分别开启远程屏幕读取或操作，并在手机逐次确认具体请求后，才读取当前活动窗口最多 100 个无障碍节点摘要，或执行已确认的屏幕动作。服务启用期间每 1.5 秒轮询已配对 Worker 等待请求；轮询本身不会读取屏幕。密码/可编辑节点及其子节点文字会跳过，其他屏幕文字仍可能敏感；读取结果会经 Worker 返回 MCP。</string>
+    <string name="voidnexus_login_security">VoidID 登录只通过同源 Worker 探测和轮询；邮箱仅供核对，绝不用于匹配或合并身份。PAT、OIDC token 和重新认证令牌不持久化。</string>
 </resources>
