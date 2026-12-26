@@ -32,7 +32,7 @@ class AccessibilityCaptureService : AccessibilityService() {
         pollingJob = scope.launch {
             while (isActive) {
                 val settings = getSharedPreferences("canary_settings", MODE_PRIVATE)
-                val enabled = settings.getBoolean("remote_screen_read", false) || settings.getBoolean("remote_screen_control", false)
+                val enabled = settings.getBoolean("remote_screen_read", false) || settings.getBoolean("remote_screen_control", false) || settings.getBoolean("remote_screen_capture", false)
                 if (enabled && DeviceCollectors.isAccessibilityEnabled(this@AccessibilityCaptureService)) {
                     val workerUrl = settings.getString("worker_url", "").orEmpty()
                     val token = SecureTokenStore(this@AccessibilityCaptureService).readDeviceToken()
@@ -94,7 +94,20 @@ class AccessibilityCaptureService : AccessibilityService() {
             .apply()
     }
 
-    fun captureActiveWindow(): JSONObject? = rootInActiveWindow?.let(::buildSnapshot)
+    fun captureActiveWindow(): JSONObject {
+        if (!DeviceCollectors.isAccessibilityEnabled(this)) return diagnosticSnapshot("accessibility_service_unavailable")
+        val root = rootInActiveWindow ?: return diagnosticSnapshot("active_window_unavailable")
+        val snapshot = buildSnapshot(root) ?: return diagnosticSnapshot("active_window_unavailable")
+        if (snapshot.optJSONArray("nodes")?.length() == 0) snapshot.put("error", "no_accessibility_nodes")
+        return snapshot
+    }
+
+    private fun diagnosticSnapshot(error: String): JSONObject = JSONObject()
+        .put("packageName", "unknown")
+        .put("capturedAt", Instant.now().toString())
+        .put("nodes", org.json.JSONArray())
+        .put("truncated", false)
+        .put("error", error)
 
     private fun buildSnapshot(root: AccessibilityNodeInfo): JSONObject? {
         val rootPackage = root.packageName?.toString()?.take(200) ?: "unknown"

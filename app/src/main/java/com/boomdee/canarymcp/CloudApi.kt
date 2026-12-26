@@ -167,6 +167,13 @@ class CloudApi(private val baseUrl: String, private val token: String? = null) {
         )
     }
 
+    internal suspend fun uploadScreenshot(requestId: String, jpeg: ByteArray): JSONObject = withContext(Dispatchers.IO) {
+        require(jpeg.isNotEmpty() && jpeg.size <= 1024 * 1024) { "截图必须是非空 JPEG 且不超过 1 MiB。" }
+        val response = requestBinary("POST", "/v1/device/actions/$requestId/screenshot", jpeg, "image/jpeg")
+        require(response.optBoolean("ok") && response.optString("status") == "completed") { "Worker 未确认截图已安全保存。" }
+        response.optJSONObject("result") ?: throw IllegalStateException("Worker 未返回截图 asset metadata。")
+    }
+
     suspend fun sync(context: Context, preferences: android.content.SharedPreferences): SyncResult = withContext(Dispatchers.IO) {
         DeviceMutationLock.mutex.withLock {
             val uploaded = mutableListOf<String>()
@@ -289,6 +296,28 @@ class CloudApi(private val baseUrl: String, private val token: String? = null) {
         } finally {
             connection.disconnect()
         }
+    }
+
+    private fun requestBinary(method: String, path: String, bytes: ByteArray, contentType: String): JSONObject {
+        if (token.isNullOrBlank()) throw IllegalStateException("请先配对设备。")
+        val root = baseUrl.trim().trimEnd('/')
+        val parsed = runCatching { URL(root) }.getOrElse { throw IllegalArgumentException("Worker 地址无效。") }
+        if (parsed.protocol != "https" || parsed.userInfo != null || parsed.query != null || parsed.ref != null || parsed.path !in setOf("", "/") || (parsed.port != -1 && parsed.port != 443)) {
+            throw IllegalArgumentException("Worker 地址必须使用 HTTPS 且不能包含路径。")
+        }
+        val connection = (URL(root + path).openConnection() as HttpURLConnection).apply {
+            requestMethod = method; instanceFollowRedirects = false; connectTimeout = 12_000; readTimeout = 20_000; useCaches = false
+            setRequestProperty("Accept", "application/json"); setRequestProperty("Cache-Control", "no-store")
+            setRequestProperty("Authorization", "Bearer $token"); setRequestProperty("Content-Type", contentType)
+            doOutput = true; setFixedLengthStreamingMode(bytes.size); outputStream.use { it.write(bytes) }
+        }
+        return try {
+            val status = connection.responseCode
+            val stream = if (status in 200..299) connection.inputStream else connection.errorStream
+            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            if (status !in 200..299) throw ApiException("Worker 截图上传失败（HTTP $status）。")
+            if (text.isBlank()) JSONObject() else JSONObject(text)
+        } finally { connection.disconnect() }
     }
 
     private fun validateWebhookTarget(value: String) {

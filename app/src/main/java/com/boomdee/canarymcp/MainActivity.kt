@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -173,6 +174,7 @@ private fun CanaryHome() {
     var storageEnabled by rememberSaveable { mutableStateOf(settings.getBoolean("share_storage", false)) }
     var remoteScreenReadEnabled by rememberSaveable { mutableStateOf(settings.getBoolean("remote_screen_read", false)) }
     var remoteScreenControlEnabled by rememberSaveable { mutableStateOf(settings.getBoolean("remote_screen_control", false)) }
+    var remoteScreenCaptureEnabled by rememberSaveable { mutableStateOf(settings.getBoolean("remote_screen_capture", false)) }
     var smsReadEnabled by rememberSaveable { mutableStateOf(settings.getBoolean("sms_read_enabled", false)) }
     var smsSendEnabled by rememberSaveable { mutableStateOf(settings.getBoolean("sms_send_enabled", false)) }
     var remoteFileReadEnabled by rememberSaveable { mutableStateOf(settings.getBoolean("remote_file_read", false)) }
@@ -290,6 +292,20 @@ private fun CanaryHome() {
     val cameraPreviewLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicturePreview()) { bitmap ->
         pendingCameraResult?.complete(bitmap)
         pendingCameraResult = null
+    }
+    val screenCaptureLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val data = result.data
+        if (result.resultCode == android.app.Activity.RESULT_OK && data != null) {
+            ScreenCaptureService.start(context, result.resultCode, data)
+            remoteScreenCaptureEnabled = true
+            settings.edit().putBoolean("remote_screen_capture", true).apply()
+            scope.launch { snackbars.showSnackbar("屏幕共享已开启；截图可能含敏感内容并上传到已配对 Worker/R2，保留 24 小时。") }
+        } else {
+            remoteScreenCaptureEnabled = false
+            settings.edit().putBoolean("remote_screen_capture", false).apply()
+            scope.launch { snackbars.showSnackbar("系统拒绝屏幕捕获授权；截图能力保持关闭。") }
+        }
+        refreshCounter += 1
     }
 
     suspend fun chooseReadFile(): Uri? {
@@ -606,7 +622,7 @@ private fun CanaryHome() {
         while (isActive) {
             val isForeground = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
             if (isForeground && phoneActionJob?.isActive != true) {
-                val remoteScreenEnabled = settings.getBoolean("remote_screen_read", false) || settings.getBoolean("remote_screen_control", false)
+                val remoteScreenEnabled = settings.getBoolean("remote_screen_read", false) || settings.getBoolean("remote_screen_control", false) || settings.getBoolean("remote_screen_capture", false)
                 val serviceOwnsPolling = remoteScreenEnabled && DeviceCollectors.isAccessibilityEnabled(context)
                 val smsEnabled = settings.getBoolean("sms_read_enabled", false) || settings.getBoolean("sms_send_enabled", false)
                 val interactiveEnabled = settings.getBoolean("remote_file_read", false) ||
@@ -724,7 +740,12 @@ private fun CanaryHome() {
                         }
                         Text("MCP 地址：${workerUrl.trimEnd('/')}/mcp", style = MaterialTheme.typography.bodySmall)
                         Text("待批准的登录请求", style = MaterialTheme.typography.titleMedium)
-                        Text("核对请求来源与六位一次性数字码；点击明确批准或拒绝。拒绝或不操作都不会授权 ChatGPT。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("核对请求来源与六位一次性数字码；点击明确批准或拒绝。自动允许仅跳过已授权手机动作的逐次确认；OAuth 登录必须在此收件箱逐项批准。拒绝或不操作都不会授权 ChatGPT。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        OutlinedButton(
+                            onClick = { oauthInboxError = null; refreshCounter += 1 },
+                            enabled = oauthDecisionInFlight == null,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text("立即刷新待批准请求") }
                         oauthInboxError?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
                         if (pendingOAuthRequests.isEmpty()) {
                             Text(if (oauthInboxError == null) "当前没有待批准请求。" else "暂时无法刷新请求列表；恢复连接后会自动重试。", style = MaterialTheme.typography.bodySmall)
@@ -904,6 +925,27 @@ private fun CanaryHome() {
                 },
                 secondary = {
                     Text("手势操作可能中断当前触摸；无需逐次确认的动作不会执行。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                },
+            )
+            ConsentCard(
+                title = "远程屏幕截图上传（独立授权）",
+                description = "截图不是无障碍树读取：必须点击按钮并完成 Android 系统屏幕捕获授权。启用后，screen.capture 会把原始 JPEG 上传到已配对 Worker/R2（最多 1 MiB，保留 24 小时），结果只返回 assetId、opaque URI 和尺寸等元数据；截图可能包含敏感内容。自动允许也不能绕过本开关或系统授权。",
+                checked = remoteScreenCaptureEnabled,
+                onCheckedChange = { enabled ->
+                    if (!enabled) {
+                        remoteScreenCaptureEnabled = false
+                        saveConsent("remote_screen_capture", false)
+                        context.stopService(Intent(context, ScreenCaptureService::class.java))
+                    } else {
+                        val manager = context.getSystemService(MediaProjectionManager::class.java)
+                        if (manager == null) scope.launch { snackbars.showSnackbar("此设备不支持 Android 屏幕捕获。") }
+                        else screenCaptureLauncher.launch(manager.createScreenCaptureIntent())
+                    }
+                },
+                secondary = {
+                    TextButton(onClick = {
+                        context.getSystemService(MediaProjectionManager::class.java)?.let { screenCaptureLauncher.launch(it.createScreenCaptureIntent()) }
+                    }) { Text(if (remoteScreenCaptureEnabled && ScreenCaptureService.isRunning()) "重新授权屏幕共享" else "开始屏幕共享/授权") }
                 },
             )
             ConsentCard(
@@ -1299,6 +1341,8 @@ private fun CanaryHome() {
                             storageEnabled = false
                             remoteScreenReadEnabled = false
                             remoteScreenControlEnabled = false
+                            remoteScreenCaptureEnabled = false
+                            context.stopService(Intent(context, ScreenCaptureService::class.java))
                             smsReadEnabled = false
                             smsSendEnabled = false
                             remoteFileReadEnabled = false
@@ -1321,6 +1365,7 @@ private fun CanaryHome() {
                                 .putBoolean("share_storage", false)
                                 .putBoolean("remote_screen_read", false)
                                 .putBoolean("remote_screen_control", false)
+                                .putBoolean("remote_screen_capture", false)
                                 .putBoolean("sms_read_enabled", false)
                                 .putBoolean("sms_send_enabled", false)
                                 .putBoolean("remote_file_read", false)

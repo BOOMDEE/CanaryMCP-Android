@@ -34,7 +34,7 @@ internal object RemoteActionCoordinator {
     const val APPROVAL_MODE_KEY = "remote_approval_mode"
     const val APPROVAL_ALWAYS = "always"
     const val APPROVAL_AUTO_ALLOW = "auto_allow"
-    val ACCESSIBILITY_ACTIONS = setOf("screen.read", "screen.tap", "screen.swipe", "screen.back", "screen.home", "screen.type", "sms.read", "sms.send")
+    val ACCESSIBILITY_ACTIONS = setOf("screen.read", "screen.capture", "screen.gesture", "screen.tap", "screen.swipe", "screen.back", "screen.home", "screen.type", "sms.read", "sms.send")
     val INTERACTIVE_ACTIONS = setOf("file.read", "file.write", "camera.capture", "code.run")
     val ALL_ACTIONS = ACCESSIBILITY_ACTIONS + INTERACTIVE_ACTIONS
 
@@ -77,8 +77,10 @@ internal object RemoteActionCoordinator {
                     api.completeDeviceAction(request.requestId, "denied")
                     return@withLock true
                 }
-            } else execute(context, request, service)
-            api.completeDeviceAction(request.requestId, "completed", result)
+            } else execute(context, request, service, api)
+            if (request.action != "screen.capture") {
+                api.completeDeviceAction(request.requestId, "completed", result)
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -93,7 +95,8 @@ internal object RemoteActionCoordinator {
         val settings = context.getSharedPreferences("canary_settings", Context.MODE_PRIVATE)
         return when (request.action) {
             "screen.read" -> settings.getBoolean("remote_screen_read", false) && service != null && DeviceCollectors.isAccessibilityEnabled(context)
-            "screen.tap", "screen.swipe", "screen.back", "screen.home", "screen.type" ->
+            "screen.capture" -> settings.getBoolean("remote_screen_capture", false) && ScreenCaptureService.isRunning()
+            "screen.gesture", "screen.tap", "screen.swipe", "screen.back", "screen.home", "screen.type" ->
                 settings.getBoolean("remote_screen_control", false) && service != null && DeviceCollectors.isAccessibilityEnabled(context)
             "sms.read" -> settings.getBoolean("sms_read_enabled", false) &&
                 hasPermission(context, Manifest.permission.READ_SMS) && DeviceCollectors.isSmsRoleHeld(context)
@@ -117,17 +120,28 @@ internal object RemoteActionCoordinator {
     private fun failureResult(action: String): JSONObject? = when (action) {
         "sms.send" -> JSONObject().put("status", "failed")
         "sms.read" -> JSONObject().put("messages", JSONArray())
-        "screen.read" -> JSONObject()
+        "screen.read" -> JSONObject().put("error", "accessibility_service_unavailable")
             .put("packageName", "unknown")
             .put("capturedAt", Instant.now().toString())
             .put("nodes", JSONArray())
             .put("truncated", false)
-        "file.read", "file.write", "camera.capture", "code.run" -> null
+        "screen.capture", "file.read", "file.write", "camera.capture", "code.run" -> null
         else -> JSONObject().put("ok", false)
     }
 
-    private suspend fun execute(context: Context, request: PendingPhoneAction, service: AccessibilityCaptureService?): JSONObject = when (request.action) {
-        "screen.read" -> service?.captureActiveWindow() ?: JSONObject()
+    private suspend fun execute(context: Context, request: PendingPhoneAction, service: AccessibilityCaptureService?, api: CloudApi): JSONObject = when (request.action) {
+        "screen.read" -> service?.captureActiveWindow() ?: throw IllegalStateException("无障碍服务未连接；无法读取屏幕树。")
+        "screen.capture" -> {
+            val capture = ScreenCaptureService.capture()
+            val asset = api.uploadScreenshot(request.requestId, capture.bytes)
+            JSONObject().put("assetId", asset.optString("assetId"))
+                .put("uri", asset.optString("uri"))
+                .put("mimeType", asset.optString("mimeType", "image/jpeg"))
+                .put("width", asset.optInt("width", capture.width))
+                .put("height", asset.optInt("height", capture.height))
+                .put("sizeBytes", asset.optInt("sizeBytes", capture.bytes.size))
+        }
+        "screen.gesture" -> JSONObject().put("ok", service?.gestureNormalized(request.args) == true)
         "screen.tap" -> JSONObject().put("ok", service?.tapNormalized(request.args.optInt("x"), request.args.optInt("y")) == true)
         "screen.swipe" -> JSONObject().put(
             "ok",
@@ -202,7 +216,9 @@ internal object RemoteActionCoordinator {
 }
 
 internal fun phoneActionConfirmation(request: PendingPhoneAction): Pair<String, String> = when (request.action) {
-    "screen.read" -> "读取当前屏幕？" to "将读取当前活动窗口的无障碍节点摘要（最多 100 个节点），并把结果发送到你配对的 Worker，再返回给 MCP 客户端。密码/可编辑节点及其子节点的文字不会采集；其他可见文字仍可能敏感。"
+    "screen.read" -> "读取屏幕树？" to "将读取当前活动窗口的无障碍节点摘要。服务未连接、活动窗口不可用或没有节点时会返回可诊断错误；其他可见文字仍可能敏感。"
+    "screen.capture" -> "确认上传屏幕截图？" to "将通过 Android 系统屏幕捕获授权生成 JPEG，并上传到已配对 Worker/R2。截图可能包含敏感内容，R2 URI 保留 24 小时；不会把图片或 base64 放进结果 JSON。"
+    "screen.gesture" -> "确认执行多点手势？" to "将按请求中的归一化坐标和时间点在当前屏幕真实执行多点手势。"
     "screen.tap" -> "确认点按？" to "目标坐标：屏幕宽度的 ${request.args.optInt("x")} / 10000、高度的 ${request.args.optInt("y")} / 10000。确认后会执行一次点按。"
     "screen.swipe" -> "确认滑动？" to "从 (${request.args.optInt("startX")}, ${request.args.optInt("startY")}) 滑动到 (${request.args.optInt("endX")}, ${request.args.optInt("endY")})，坐标范围为 0–10000；时长 ${request.args.optInt("durationMs")} 毫秒。"
     "screen.back" -> "确认返回？" to "确认后会在当前屏幕执行一次系统返回操作。"
@@ -235,6 +251,27 @@ internal suspend fun AccessibilityCaptureService.swipeNormalized(startX: Int, st
     val path = Path().apply { moveTo(screenX(startX), screenY(startY)); lineTo(screenX(endX), screenY(endY)) }
     val stroke = GestureDescription.StrokeDescription(path, 0, durationMs.coerceIn(100, 1500).toLong())
     return dispatchConfirmedGesture(GestureDescription.Builder().addStroke(stroke).build())
+}
+
+internal suspend fun AccessibilityCaptureService.gestureNormalized(args: JSONObject): Boolean {
+    val points = args.optJSONArray("points") ?: return false
+    if (points.length() !in 2..32) return false
+    val metrics = resources.displayMetrics
+    val path = Path()
+    var previousTime = -1
+    for (index in 0 until points.length()) {
+        val point = points.optJSONObject(index) ?: return false
+        val x = point.optInt("x", -1)
+        val y = point.optInt("y", -1)
+        val time = point.optInt("tMs", -1)
+        if (x !in 0..10_000 || y !in 0..10_000 || time < 0 || time <= previousTime || time > 2_000) return false
+        val px = (x * metrics.widthPixels / 10_000f).coerceIn(0f, (metrics.widthPixels - 1).coerceAtLeast(0).toFloat())
+        val py = (y * metrics.heightPixels / 10_000f).coerceIn(0f, (metrics.heightPixels - 1).coerceAtLeast(0).toFloat())
+        if (index == 0) path.moveTo(px, py) else path.lineTo(px, py)
+        previousTime = time
+    }
+    return dispatchConfirmedGesture(GestureDescription.Builder()
+        .addStroke(GestureDescription.StrokeDescription(path, 0, previousTime.toLong())).build())
 }
 
 private suspend fun AccessibilityCaptureService.dispatchConfirmedGesture(gesture: GestureDescription): Boolean =
