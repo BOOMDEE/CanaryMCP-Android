@@ -24,107 +24,61 @@ data class SyncResult(
 )
 
 class CloudApi(private val baseUrl: String, private val token: String? = null) {
-    data class VoidNexusProvider(val issuer: String, val authorizationEndpoint: String, val tokenEndpoint: String, val userinfoEndpoint: String, val clientId: String, val redirectUri: String, val scopes: List<String>)
-    data class VoidNexusStart(val sessionId: String, val authorizationUrl: String, val expiresAt: String?)
-    data class VoidNexusStatus(val status: String, val subject: String?, val displayName: String?, val email: String?, val githubLogin: String?)
+    data class PairResult(val deviceId: String, val deviceToken: String)
+    data class OAuthDeviceRequest(val requestId: String, val clientHost: String, val code: String, val expiresAt: String)
+    enum class OAuthDecision { APPROVE, REJECT }
 
-    suspend fun voidNexusProvider(): VoidNexusProvider? = withContext(Dispatchers.IO) {
-        val providers = request("GET", "/v1/auth/providers", requireHttps = true).optJSONArray("providers") ?: return@withContext null
-        for (index in 0 until providers.length()) {
-            val provider = providers.optJSONObject(index) ?: continue
-            if (provider.optString("id") != "voidnexus") continue
-            val issuer = provider.optString("issuer")
-            val authorization = provider.optString("authorizationEndpoint")
-            val tokenEndpoint = provider.optString("tokenEndpoint")
-            val userinfo = provider.optString("userinfoEndpoint")
-            val clientId = provider.optString("clientId")
-            val redirect = provider.optString("redirectUri")
-            if (listOf(issuer, authorization, tokenEndpoint, userinfo, clientId, redirect).any { it.isBlank() } || listOf(issuer, authorization, tokenEndpoint, userinfo, redirect).any { !isHttpsUrl(it) }) return@withContext null
-            val scopes = mutableListOf<String>()
-            provider.optJSONArray("scopes")?.let { array -> for (i in 0 until array.length()) array.optString(i).takeIf { it.isNotBlank() }?.let(scopes::add) }
-            return@withContext VoidNexusProvider(issuer, authorization, tokenEndpoint, userinfo, clientId, redirect, scopes)
-        }
-        null
-    }
-
-    suspend fun voidNexusReauth(githubPat: String): String = withContext(Dispatchers.IO) {
-        request("POST", "/v1/auth/github/reauth", JSONObject().put("githubPat", githubPat), authenticated = true, requireHttps = true)
-            .optString("reauthToken").takeIf { it.isNotBlank() } ?: throw IllegalStateException("Worker 未返回重新认证令牌。")
-    }
-
-    suspend fun voidNexusLinkStart(reauthToken: String): VoidNexusStart = voidNexusStart("/v1/auth/voidnexus/link/start", JSONObject().put("reauthToken", reauthToken), true)
-    suspend fun voidNexusPairStart(pairingSecret: String, label: String): VoidNexusStart = voidNexusStart("/v1/auth/voidnexus/pair/start", JSONObject().put("pairingSecret", pairingSecret).put("label", label), false)
-
-    private suspend fun voidNexusStart(path: String, body: JSONObject, authenticated: Boolean): VoidNexusStart = withContext(Dispatchers.IO) {
-        val response = request("POST", path, body, authenticated = authenticated, requireHttps = true)
-        val sessionId = response.optString("sessionId")
-        val authorizationUrl = response.optString("authorizationUrl")
-        require(Regex("^[0-9a-f-]{36}$", RegexOption.IGNORE_CASE).matches(sessionId) && isHttpsUrl(authorizationUrl)) { "Worker 返回的登录会话无效。" }
-        VoidNexusStart(sessionId, authorizationUrl, response.optString("expiresAt").takeIf { it.isNotBlank() })
-    }
-
-    suspend fun voidNexusStatus(sessionId: String): VoidNexusStatus = withContext(Dispatchers.IO) {
-        require(Regex("^[0-9a-f-]{36}$", RegexOption.IGNORE_CASE).matches(sessionId)) { "登录会话无效。" }
-        val encoded = URLEncoder.encode(sessionId, Charsets.UTF_8.name())
-        val response = request("GET", "/v1/auth/voidnexus/status?sessionId=$encoded", requireHttps = true)
-        val identity = response.optJSONObject("identity")
-        VoidNexusStatus(response.optString("status"), identity?.optString("sub")?.takeIf { it.isNotBlank() }, identity?.optString("displayName")?.takeIf { it.isNotBlank() }, identity?.optString("email")?.takeIf { it.isNotBlank() }, response.optJSONObject("githubUser")?.optString("login")?.takeIf { it.isNotBlank() })
-    }
-
-    suspend fun voidNexusConfirm(sessionId: String, confirmed: Boolean, pairingSecret: String? = null) = withContext(Dispatchers.IO) {
-        val body = JSONObject().put("sessionId", sessionId).put("confirmed", confirmed)
-        pairingSecret?.let { body.put("pairingSecret", it) }
-        request("POST", if (pairingSecret == null) "/v1/auth/voidnexus/link/confirm" else "/v1/auth/voidnexus/pair/confirm", body, authenticated = pairingSecret == null, requireHttps = true)
-    }
-
-    data class GitHubAuthResult(
-        val status: String,
-        val purpose: String?,
-        val deviceId: String?,
-        val deviceToken: String?,
-        val mcpToken: String?,
-        val expiresAt: String?,
-        val githubLogin: String?,
-    )
-
-    suspend fun authorizeWithGitHubPat(
-        mode: String,
-        githubPat: String,
-        pairingSecret: String? = null,
-        label: String? = null,
-        deviceId: String? = null,
-        authenticateWithDeviceToken: Boolean = false,
-    ): GitHubAuthResult = withContext(Dispatchers.IO) {
-        val body = JSONObject()
-            .put("mode", mode)
-            .put("githubPat", githubPat)
-        pairingSecret?.let { body.put("pairingSecret", it) }
-        label?.let { body.put("label", it) }
-        deviceId?.let { body.put("deviceId", it) }
+    suspend fun pair(deviceId: String, label: String): PairResult = withContext(Dispatchers.IO) {
+        require(Regex("^[A-Z2-7]{6}$").matches(deviceId)) { "设备 ID 必须是 6 位 Base32 字符。" }
         val response = request(
             method = "POST",
-            path = "/v1/auth/github/pat",
-            body = body,
-            authenticated = authenticateWithDeviceToken,
+            path = "/v1/pair",
+            body = JSONObject().put("deviceId", deviceId).put("label", label),
             requireHttps = true,
         )
-        GitHubAuthResult(
-            status = response.optString("status", ""),
-            purpose = response.optString("purpose").takeIf { it.isNotBlank() },
-            deviceId = response.optString("deviceId").takeIf { it.isNotBlank() },
-            deviceToken = response.optString("deviceToken").takeIf { it.isNotBlank() },
-            mcpToken = response.optString("mcpToken").takeIf { it.isNotBlank() },
-            expiresAt = response.optString("expiresAt").takeIf { it.isNotBlank() },
-            githubLogin = response.optJSONObject("githubUser")?.optString("login")?.takeIf { it.isNotBlank() },
-        )
+        val returnedId = response.optString("deviceId")
+        val returnedToken = response.optString("deviceToken")
+        require(Regex("^[A-Z2-7]{6}$").matches(returnedId) && returnedToken.isNotBlank()) { "Worker 返回的配对结果无效。" }
+        PairResult(returnedId, returnedToken)
     }
 
-    suspend fun approveOAuthSession(sessionId: String) = withContext(Dispatchers.IO) {
-        require(Regex("^[0-9a-f-]{36}$", RegexOption.IGNORE_CASE).matches(sessionId)) { "OAuth 会话 ID 无效。" }
+    suspend fun updateDeviceId(deviceId: String): String = withContext(Dispatchers.IO) {
+        require(Regex("^[A-Z2-7]{6}$").matches(deviceId)) { "设备 ID 必须是 6 位 Base32 字符。" }
+        val returnedId = request(
+            method = "POST",
+            path = "/v1/device/id",
+            body = JSONObject().put("deviceId", deviceId),
+            authenticated = true,
+            requireHttps = true,
+        ).optString("deviceId")
+        require(Regex("^[A-Z2-7]{6}$").matches(returnedId)) { "Worker 返回的设备 ID 无效。" }
+        returnedId
+    }
+
+    suspend fun pendingOAuthRequests(): List<OAuthDeviceRequest> = withContext(Dispatchers.IO) {
+        val requests = request(method = "GET", path = "/oauth/device-requests", authenticated = true)
+            .optJSONArray("requests") ?: return@withContext emptyList()
+        buildList {
+            for (index in 0 until requests.length()) {
+                val item = requests.optJSONObject(index) ?: continue
+                val requestId = item.optString("requestId")
+                val clientHost = item.optString("clientHost")
+                val code = item.optString("code")
+                val expiresAt = item.optString("expiresAt")
+                if (!Regex("^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$", RegexOption.IGNORE_CASE).matches(requestId)) continue
+                if (clientHost.isBlank() || !Regex("^[0-9]{6}$").matches(code) || runCatching { Instant.parse(expiresAt) }.isFailure) continue
+                add(OAuthDeviceRequest(requestId, clientHost, code, expiresAt))
+            }
+        }
+    }
+
+    suspend fun decideOAuthRequest(pending: OAuthDeviceRequest, decision: OAuthDecision) = withContext(Dispatchers.IO) {
+        require(Regex("^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$", RegexOption.IGNORE_CASE).matches(pending.requestId)) { "OAuth 请求 ID 无效。" }
+        require(Regex("^[0-9]{6}$").matches(pending.code)) { "OAuth 批准码必须是 6 位数字。" }
         request(
             method = "POST",
             path = "/oauth/device-approve",
-            body = JSONObject().put("sessionId", sessionId),
+            body = JSONObject().put("requestId", pending.requestId).put("code", pending.code).put("decision", decision.name.lowercase()),
             authenticated = true,
         )
     }
@@ -313,27 +267,17 @@ class CloudApi(private val baseUrl: String, private val token: String? = null) {
             if (status !in 200..299) {
                 val errorCode = runCatching { JSONObject(text).optString("error") }.getOrDefault("")
                 val message = when (errorCode) {
-                    "invalid_credentials", "unauthorized" -> "配对密钥或令牌无效，请检查连接设置。"
-                    "github_login_required" -> "Worker 已要求 GitHub 登录；请更新 CanaryMCP App。"
-                    "github_auth_not_configured" -> "Worker 尚未配置有效的配对密钥。"
-                    "github_pat_invalid" -> "GitHub PAT 无效、已过期，或缺少读取账号资料的权限。"
-                    "github_identity_unavailable" -> "暂时无法向 GitHub 验证账号，请稍后重试。"
-                    "invalid_label" -> "设备标签无效，请使用 1–80 个普通字符。"
-                    "github_device_flow_disabled" -> "GitHub OAuth App 尚未启用 Device Flow。"
-                    "github_authorization_denied" -> "你拒绝了 GitHub 登录授权。"
-                    "identity_not_linked" -> "此 VoidID 尚未绑定 GitHub owner；请先在已配对设备上完成绑定。"
-                    "voidnexus_unavailable" -> "VoidID 服务或 Worker 配置暂不可用；入口会在服务恢复后重新显示。"
-                    "github_reauthentication_required" -> "GitHub 重新认证已过期或已使用，请重新提交当前 owner 的 PAT。"
-                    "github_identity_mismatch" -> "GitHub PAT 与此设备当前绑定的 owner 不一致；未建立绑定。"
-                    "identity_confirmation_expired" -> "VoidID 确认会话已过期或已使用，请重新开始。"
-                    "identity_owner_conflict" -> "此 VoidID 已绑定到另一个 GitHub owner，现有关联未更改。"
-                    "github_session_expired" -> "GitHub 登录码已过期，请重新开始。"
-                    "github_session_not_found" -> "GitHub 登录会话已失效，请重新开始。"
-                    "device_already_linked" -> "此设备已绑定 GitHub 账号；无需重复认领。"
-                    "device_not_found" -> "找不到此 GitHub 账号绑定的设备。"
-                    "device_identity_mismatch" -> "GitHub 账号与设备绑定不一致，未签发 MCP 令牌。"
-                    "poll_too_soon" -> "正在按 GitHub 的安全间隔检查授权，请稍候。"
-                    "rate_limited" -> "GitHub 登录请求过于频繁，请稍后再试。"
+                    "invalid_credentials", "unauthorized" -> "设备令牌无效，请检查连接设置或重新配对。"
+                    "github_auth_disabled" -> "旧版 GitHub 登录已停用；请使用 DeviceID 与手机一次性码授权。"
+                    "pairing_not_configured" -> "Worker 配对服务尚未配置完成。"
+                    "invalid_device_id" -> "设备 ID 无效；请生成新的 6 位 Base32 ID 后重试。"
+                    "device_id_in_use", "device_id_conflict" -> "该设备 ID 已被占用，请随机生成新的 ID 后重试。"
+                    "device_id_not_allowed" -> "此设备 ID 不在自托管 Worker 的 WHITELIST 中。"
+                    "whitelist_misconfigured" -> "Worker 的 WHITELIST 设置格式无效，请检查六位 Base32 ID。"
+                    "invalid_code", "oauth_code_expired" -> "OAuth 数字批准码无效或已过期，请在浏览器重新开始授权。"
+                    "invalid_or_expired_code" -> "OAuth 请求已处理或已过期，请在浏览器重新开始授权。"
+                    "access_denied" -> "你已在手机上拒绝此次 OAuth 请求。"
+                    "rate_limited" -> "请求过于频繁，请稍后再试。"
                     "body_too_large" -> "快照过大，未上传。"
                     "invalid_webhook_config" -> "Webhook 地址或签名密钥无效；请检查 HTTPS 地址及签名密钥长度。"
                     "webhook_not_configured" -> "Worker 尚未设置 Webhook 加密密钥。"
@@ -346,11 +290,6 @@ class CloudApi(private val baseUrl: String, private val token: String? = null) {
             connection.disconnect()
         }
     }
-
-    private fun isHttpsUrl(value: String): Boolean = runCatching {
-        val parsed = URL(value)
-        parsed.protocol == "https" && parsed.userInfo == null && parsed.query == null && parsed.ref == null && parsed.port in listOf(-1, 443)
-    }.getOrDefault(false)
 
     private fun validateWebhookTarget(value: String) {
         val parsed = runCatching { URI(value) }.getOrElse { throw IllegalArgumentException("Webhook 目标必须是 HTTPS 公网域名。") }

@@ -11,6 +11,9 @@ CanaryMCP Android 是连接 CanaryMCP Cloudflare Worker 与 Remote MCP 的 Andro
 - 七类设备上下文分别授权，默认关闭；只有用户手动同步时才采集并上传。
 - 屏幕、短信、所选文件、相机预览和受限 JavaScript 是单独授权的手机动作。
 - 手机默认逐项审批。可在手机本机选择自动允许，但不能绕过独立开关、Android 权限、系统文件选择器或相机界面。
+- DeviceID 为六位 RFC4648 Base32 字符，可在 App 中随时随机更换；自托管 Worker 可用 Worker Secret `WHITELIST` 限制允许的 ID。
+- 已配对手机在前台轮询待批准 OAuth 请求，显示来源域名、六位一次性数字码和到期时间；用户可分别明确批准或拒绝。Worker 会按设备隔离请求，并在批准/拒绝后清除请求码。
+- 升级旧版安装时，App 保留原设备令牌、SharedPreferences 和 Android Keystore 存储；旧格式 DeviceID 会以现有令牌更新为六位 Base32 ID，不清除其他设置。更新需要 Worker 可达；完成前会显示迁移状态。
 - 不做后台上下文采集或定时同步；不读取 IMEI、Android ID、序列号或广告 ID。
 - 无障碍与短信能力可能触及验证码、私人通信等敏感数据；SMS 角色/权限和应用商店分发资格均有限制，使用前请读[隐私与安全说明](https://github.com/BOOMDEE/CanaryMCP/blob/main/docs/guide/privacy-security.md)及[Android 使用指南](https://github.com/BOOMDEE/CanaryMCP/blob/main/docs/guide/android-app.md)。
 
@@ -23,6 +26,8 @@ CanaryMCP Android 是连接 CanaryMCP Cloudflare Worker 与 Remote MCP 的 Andro
 | `v0.2.0` | 2026-11-14 10:06 | 无。原始 Release 未包含 APK。 |
 | `v0.2.1` | 2026-11-15 03:20 | `CanaryMCP-v0.2.1.apk` |
 | `v0.3.0` | 2026-12-13 10:45 | `CanaryMCP-Android-v0.3.0-candidate.apk` |
+
+> 当前源码包含 `v0.4.0`（versionCode `5`）的本地签名候选构建，尚未发布到 GitHub Releases。
 
 迁移保留了对应版本的 Android 源码历史和 APK 文件。各 Release 说明标明原始发布时间；附件按原始二进制迁移。版本校验值：
 
@@ -39,7 +44,7 @@ cd CanaryMCP-Android
 ./gradlew assembleDebug
 ```
 
-Release 构建使用 `./gradlew assembleRelease`。签名打包需在本地配置 `CANARYMCP_RELEASE_STORE_FILE`、`CANARYMCP_RELEASE_STORE_PASSWORD`、`CANARYMCP_RELEASE_KEY_ALIAS` 与 `CANARYMCP_RELEASE_KEY_PASSWORD`；不要提交 keystore、签名口令或 APK 构建产物。应用配对需要 Worker 根地址、配对密钥和 GitHub PAT；只向你信任的 HTTPS Worker 提交凭证，详情见[快速开始](https://github.com/BOOMDEE/CanaryMCP/blob/main/docs/guide/quickstart.md)。
+Release 构建使用 `./gradlew assembleRelease`。签名打包需在本地配置 `CANARYMCP_RELEASE_STORE_FILE`、`CANARYMCP_RELEASE_STORE_PASSWORD`、`CANARYMCP_RELEASE_KEY_ALIAS` 与 `CANARYMCP_RELEASE_KEY_PASSWORD`；不要提交 keystore、签名口令或 APK 构建产物。应用配对只需 Worker 根地址和设备标签；Android 只发送六位 Base32 DeviceID 与标签，不需要 GitHub PAT、固定配对密钥或身份提供商登录。Worker 管理者将 `PAIRING_SECRET` 保留在服务端，用于 OAuth 一次性码保护和配对限流；可选身份链接不参与新配对或手机批准。详情见[快速开始](https://github.com/BOOMDEE/CanaryMCP/blob/main/docs/guide/quickstart.md)。
 
 ## English
 
@@ -50,6 +55,9 @@ CanaryMCP Android is the companion app for the CanaryMCP Cloudflare Worker and R
 - Seven device-context categories are separately opted into and off by default; data is collected and uploaded only after a manual sync.
 - Screen, SMS, selected-file, camera-preview, and bounded JavaScript actions have separate controls.
 - Per-action phone approval is the default. Auto-allow can be enabled locally, but cannot bypass independent toggles, Android permissions, the system file picker, or camera UI.
+- DeviceIDs are six RFC 4648 Base32 characters and can be randomly rotated at any time; self-hosted Workers can restrict allowed IDs with the `WHITELIST` Worker Secret.
+- While the paired app is foregrounded, its inbox polls pending OAuth requests and shows the source host, six-digit one-time code, and expiry. The user can explicitly approve or reject each request; the Worker isolates requests per device and clears the code after either decision.
+- Upgrading an older install retains the device token, SharedPreferences, and Android Keystore storage. An old-format DeviceID is updated to a six-character Base32 ID with the existing device token; other settings are not cleared. The Worker must be reachable to finish this migration.
 - No background context collection or scheduled sync; no IMEI, Android ID, serial number, or advertising ID is read.
 - Accessibility and SMS may expose sensitive data such as verification codes or private messages. Android SMS roles/permissions and store-distribution eligibility are restricted; review the [privacy and security guide](https://github.com/BOOMDEE/CanaryMCP/blob/main/docs/en/guide/privacy-security.md) and [Android guide](https://github.com/BOOMDEE/CanaryMCP/blob/main/docs/en/guide/android-app.md) before use.
 
@@ -62,6 +70,8 @@ Download signed APKs from [GitHub Releases](https://github.com/BOOMDEE/CanaryMCP
 | `v0.2.0` | 2026-11-14 10:06 | None; the original release did not include an APK. |
 | `v0.2.1` | 2026-11-15 03:20 | `CanaryMCP-v0.2.1.apk` |
 | `v0.3.0` | 2026-12-13 10:45 | `CanaryMCP-Android-v0.3.0-candidate.apk` |
+
+> The current source contains a locally signed candidate build for `v0.4.0` (versionCode `5`); it has not been published to GitHub Releases.
 
 The corresponding Android source history and APK files were migrated. Release notes record the original publication times; APK binaries were transferred unchanged. SHA-256 checksums:
 
@@ -78,16 +88,4 @@ cd CanaryMCP-Android
 ./gradlew assembleDebug
 ```
 
-For a signed Release build, run `./gradlew assembleRelease` with `CANARYMCP_RELEASE_STORE_FILE`, `CANARYMCP_RELEASE_STORE_PASSWORD`, `CANARYMCP_RELEASE_KEY_ALIAS`, and `CANARYMCP_RELEASE_KEY_PASSWORD` configured locally. Never commit the keystore, signing credentials, or APK build outputs. Pairing requires a Worker root URL, pairing secret, and GitHub PAT; submit credentials only to a trusted HTTPS Worker. See the [quick start](https://github.com/BOOMDEE/CanaryMCP/blob/main/docs/en/guide/quickstart.md).
-
-## VoidID / VoidNexus 登录（Android）
-
-Android 仅通过配置的同源 Worker `GET /v1/auth/providers` 探测 VoidNexus；只有响应中存在完整且 HTTPS 的 `id=voidnexus` provider 时才显示入口。Android 不直接请求 VoidNexus 域名，也不会用浏览器 CORS 结果判断可用性。登录浏览器跳转使用 Worker 返回的 HTTPS `authorizationUrl`；App 前台时每 2 秒轮询，后台暂停轮询但保留 5 分钟总会话期限。启动和恢复时会重新探测 provider，失败或配置缺失会隐藏入口。
-
-未配对设备仍必须同时提供 pairing secret 和 GitHub PAT。已配对设备的“绑定 VoidID”会先用既有 GitHub PAT 进行短期 reauth，再启动 VoidNexus 登录；确认对话框显示 VoidID subject、邮箱（如有）和 GitHub `@login`。邮箱只供用户核对，绝不用于匹配或合并身份，只有用户明确确认才关联。取消不会改变绑定。PAT 与 reauth token 仅在内存中短暂使用，不写入 preferences；OIDC access/ID token 保留在 Worker 端，不返回给 App。
-
-## VoidID / VoidNexus sign-in (Android)
-
-The app checks VoidNexus only through the configured same-origin Worker `GET /v1/auth/providers`; the entry is shown only when the response contains a complete HTTPS `id=voidnexus` provider. Android does not call the VoidNexus domain directly or infer availability from browser CORS. Sign-in opens the Worker-provided HTTPS `authorizationUrl`; while the app is foregrounded it polls the Worker status endpoint every two seconds. Polling pauses in the background, with a five-minute total session deadline. Provider availability is checked again on app start/resume; a missing configuration or failed probe hides the entry.
-
-An unpaired device still requires both the pairing secret and GitHub PAT. Linking from a paired device first reauthenticates the existing GitHub owner with a short-lived PAT proof, then opens VoidNexus. The confirmation dialog shows the VoidID subject, email (if supplied), and GitHub `@login`. Email is only a review hint and never matches or merges identities; the link is saved only after explicit confirmation. Cancel leaves the existing binding unchanged. PAT and reauth tokens exist only briefly in memory and are not stored in preferences; OIDC access/ID tokens stay on the Worker and are never returned to the app.
+For a signed Release build, run `./gradlew assembleRelease` with `CANARYMCP_RELEASE_STORE_FILE`, `CANARYMCP_RELEASE_STORE_PASSWORD`, `CANARYMCP_RELEASE_KEY_ALIAS`, and `CANARYMCP_RELEASE_KEY_PASSWORD` configured locally. Never commit the keystore, signing credentials, or APK build outputs. Pairing requires only the Worker root URL and device label; Android sends its six-character Base32 DeviceID and label, with no GitHub PAT, fixed pairing secret, or identity-provider sign-in. The Worker operator keeps `PAIRING_SECRET` server-side for OAuth-code protection and rate-limit hashing; optional identity linking is separate from new pairing and phone approval. See the [quick start](https://github.com/BOOMDEE/CanaryMCP/blob/main/docs/en/guide/quickstart.md).

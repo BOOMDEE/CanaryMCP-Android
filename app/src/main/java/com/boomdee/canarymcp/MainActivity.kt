@@ -11,8 +11,6 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.provider.Settings
 import android.provider.Telephony
 import android.provider.OpenableColumns
@@ -87,8 +85,17 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.security.MessageDigest
-import java.time.Instant
+import java.security.SecureRandom
+
+private val deviceIdPattern = Regex("^[A-Z2-7]{6}$")
+private val secureRandom = SecureRandom()
+private const val base32Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+
+private fun generateDeviceId(): String = buildString(6) {
+    repeat(6) { append(base32Alphabet[secureRandom.nextInt(base32Alphabet.length)]) }
+}
+
+private fun validDeviceId(value: String): Boolean = deviceIdPattern.matches(value)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -120,25 +127,20 @@ private fun CanaryHome() {
     val settings = remember { context.getSharedPreferences("canary_settings", Context.MODE_PRIVATE) }
     val tokenStore = remember { SecureTokenStore(context) }
     val snackbars = remember { SnackbarHostState() }
+    val initiallyPaired = remember { tokenStore.readDeviceToken() != null }
 
     var workerUrl by rememberSaveable {
         mutableStateOf(settings.getString("worker_url", "https://canarymcp.boomdee.dpdns.org") ?: "")
     }
-    var pairingSecret by rememberSaveable { mutableStateOf("") }
-    var paired by remember { mutableStateOf(tokenStore.readDeviceToken() != null) }
+    var paired by remember { mutableStateOf(initiallyPaired) }
     var deviceLabel by rememberSaveable { mutableStateOf(settings.getString("device_label", "Android 手机") ?: "Android 手机") }
-    var deviceId by rememberSaveable { mutableStateOf(settings.getString("device_id", "") ?: "") }
-    var githubLinked by remember { mutableStateOf(settings.getBoolean("github_linked", false)) }
-    var githubLogin by rememberSaveable { mutableStateOf(settings.getString("github_login", "") ?: "") }
-    var mcpTokenExpiresAt by rememberSaveable { mutableStateOf(settings.getString("mcp_token_expires_at", "") ?: "") }
-    var githubPat by remember { mutableStateOf("") }
-    var voidProvider by remember { mutableStateOf<CloudApi.VoidNexusProvider?>(null) }
-    var voidSessionId by remember { mutableStateOf("") }
-    var voidPairingMode by remember { mutableStateOf(false) }
-    var voidStatus by remember { mutableStateOf<CloudApi.VoidNexusStatus?>(null) }
-    var showVoidConfirm by remember { mutableStateOf(false) }
-    var voidConfirmBusy by remember { mutableStateOf(false) }
-    var oauthSessionId by rememberSaveable { mutableStateOf("") }
+    val storedDeviceId = remember { settings.getString("device_id", "").orEmpty() }
+    var deviceIdMigrationPending by remember { mutableStateOf(initiallyPaired && !validDeviceId(storedDeviceId)) }
+    var deviceId by rememberSaveable { mutableStateOf(if (validDeviceId(storedDeviceId)) storedDeviceId else generateDeviceId()) }
+    var deviceIdMigrationError by remember { mutableStateOf<String?>(null) }
+    var pendingOAuthRequests by remember { mutableStateOf<List<CloudApi.OAuthDeviceRequest>>(emptyList()) }
+    var oauthInboxError by remember { mutableStateOf<String?>(null) }
+    var oauthDecisionInFlight by remember { mutableStateOf<String?>(null) }
     var isBusy by remember { mutableStateOf(false) }
     var askRevoke by remember { mutableStateOf(false) }
     var showPrivacy by remember { mutableStateOf(false) }
@@ -161,9 +163,6 @@ private fun CanaryHome() {
     var webhookEnabled by remember { mutableStateOf(settings.getBoolean("webhook_enabled", false)) }
     var webhookStatusKnown by remember { mutableStateOf(false) }
     var revealWebhookUrl by remember { mutableStateOf(false) }
-    val mcpTokenValid = tokenStore.readMcpToken() != null &&
-        runCatching { Instant.parse(mcpTokenExpiresAt).isAfter(Instant.now()) }.getOrDefault(false)
-
     var batteryEnabled by rememberSaveable { mutableStateOf(settings.getBoolean("share_battery", false)) }
     var locationEnabled by rememberSaveable { mutableStateOf(settings.getBoolean("share_location", false)) }
     var preciseLocation by rememberSaveable { mutableStateOf(settings.getBoolean("precise_location", false)) }
@@ -393,8 +392,38 @@ private fun CanaryHome() {
         }
     }
 
+    LaunchedEffect(paired, workerUrl, deviceIdMigrationPending, refreshCounter) {
+        if (!paired) {
+            if (!validDeviceId(deviceId)) deviceId = generateDeviceId()
+            settings.edit().putString("device_id", deviceId).apply()
+            deviceIdMigrationPending = false
+            deviceIdMigrationError = null
+            return@LaunchedEffect
+        }
+        if (deviceIdMigrationPending && validDeviceId(deviceId)) {
+            val token = tokenStore.readDeviceToken()
+            if (token == null) {
+                deviceIdMigrationError = "设备令牌不可用，无法注册新的设备 ID；请重新配对。"
+            } else {
+                while (isActive && deviceIdMigrationPending) {
+                    try {
+                        val updatedId = CloudApi(workerUrl, token).updateDeviceId(deviceId)
+                        deviceId = updatedId
+                        settings.edit().putString("device_id", updatedId).apply()
+                        deviceIdMigrationPending = false
+                        deviceIdMigrationError = null
+                        break
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        deviceIdMigrationError = "旧版设备 ID 尚未迁移：${error.message ?: "更新失败"}。请检查网络后重试。"
+                        delay(15_000L)
+                    }
+                }
+            }
+        }
+    }
     LaunchedEffect(refreshCounter, paired, workerUrl) {
-        voidProvider = runCatching { CloudApi(workerUrl).voidNexusProvider() }.getOrNull()
         if (locationEnabled && !hasAnyLocationPermission(context)) {
             locationEnabled = false
             settings.edit().putBoolean("share_location", false).apply()
@@ -435,7 +464,7 @@ private fun CanaryHome() {
         }
         if (settings.getBoolean("location_redaction_pending", false)) removeRemoteSnapshot("location")
         if (paired) {
-            val readToken = tokenStore.readMcpToken()
+            val readToken = tokenStore.readDeviceToken()
             if (readToken != null) {
                 try {
                     val remote = CloudApi(workerUrl, readToken).webhookStatus()
@@ -464,178 +493,105 @@ private fun CanaryHome() {
         settings.edit().putBoolean(key, value).apply()
     }
 
-    fun openVoidAuthorization(start: CloudApi.VoidNexusStart, pairing: Boolean) {
-        voidSessionId = start.sessionId
-        voidPairingMode = pairing
-        voidStatus = null
-        voidConfirmBusy = false
-        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(start.authorizationUrl))) }
-            .onFailure { voidSessionId = ""; scope.launch { snackbars.showSnackbar("无法打开 VoidID 登录页面。") } }
-    }
-
-    fun startVoidPair() {
-        if (isBusy || voidProvider == null || voidSessionId.isNotBlank()) return
-        if (pairingSecret.isBlank()) { scope.launch { snackbars.showSnackbar("使用 VoidID 登录仍需要先填写配对密钥。") }; return }
-        isBusy = true
-        scope.launch {
-            try { openVoidAuthorization(CloudApi(workerUrl).voidNexusPairStart(pairingSecret, deviceLabel.ifBlank { "Android 手机" }), true) }
-            catch (_: Exception) { snackbars.showSnackbar("VoidID 登录暂时不可用，请稍后重试。") }
-            finally { isBusy = false }
-        }
-    }
-
-    fun startVoidLink() {
-        if (isBusy || voidProvider == null || voidSessionId.isNotBlank()) return
-        val pat = githubPat.trim()
-        val token = tokenStore.readDeviceToken()
-        if (pat.isBlank() || token == null) { scope.launch { snackbars.showSnackbar("请先粘贴已绑定 GitHub 账号的 PAT。") }; return }
-        githubPat = ""
-        isBusy = true
-        scope.launch {
-            try {
-                val api = CloudApi(workerUrl, token)
-                val reauth = api.voidNexusReauth(pat)
-                openVoidAuthorization(api.voidNexusLinkStart(reauth), false)
-            } catch (_: Exception) { snackbars.showSnackbar("GitHub 重新认证或 VoidID 登录失败，请重试。") }
-            finally { githubPat = ""; isBusy = false }
-        }
-    }
-
-    fun submitGitHubPat(
-        mode: String,
-        githubPatValue: String,
-        pairingSecretValue: String? = null,
-        existingDeviceToken: String? = null,
-    ) {
+    fun pairDevice() {
         if (isBusy) return
-        if (workerUrl.isBlank()) {
-            scope.launch { snackbars.showSnackbar("请先填写 Worker HTTPS 地址。") }
+        if (workerUrl.isBlank() || !validDeviceId(deviceId)) {
+            scope.launch { snackbars.showSnackbar("请填写 Worker HTTPS 地址，并确认设备 ID 为 6 位 Base32 字符。") }
             return
         }
-        val pat = githubPatValue.trim()
-        if (pat.isBlank()) {
-            scope.launch { snackbars.showSnackbar("请先粘贴 GitHub PAT。") }
-            return
-        }
-        val selectedDeviceId = deviceId.ifBlank { settings.getString("device_id", "").orEmpty() }
-        if (mode != "pair" && selectedDeviceId.isBlank()) {
-            scope.launch { snackbars.showSnackbar("设备 ID 不可用，请重新配对。") }
-            return
-        }
-        githubPat = ""
         isBusy = true
-        val worker = workerUrl
-        val label = deviceLabel.ifBlank { "Android 手机" }
         scope.launch {
             try {
-                val result = CloudApi(worker, existingDeviceToken).authorizeWithGitHubPat(
-                    mode = mode,
-                    githubPat = pat,
-                    pairingSecret = pairingSecretValue,
-                    label = if (mode == "pair") label else null,
-                    deviceId = if (mode == "mcp") selectedDeviceId else null,
-                    authenticateWithDeviceToken = mode != "pair",
-                )
-                if (result.status != "authorized" || result.purpose != mode) {
-                    throw IllegalStateException("GitHub 验证未能完成，请重试。")
-                }
-                val login = result.githubLogin.orEmpty()
-                when (mode) {
-                    "pair" -> {
-                        val newDeviceToken = result.deviceToken ?: throw IllegalStateException("Worker 未返回设备令牌。")
-                        val newDeviceId = result.deviceId ?: throw IllegalStateException("Worker 未返回设备 ID。")
-                        tokenStore.saveDeviceToken(newDeviceToken)
-                        tokenStore.clearMcpToken()
-                        deviceId = newDeviceId
-                        githubLinked = true
-                        githubLogin = login
-                        mcpTokenExpiresAt = ""
-                        settings.edit()
-                            .putString("device_id", newDeviceId)
-                            .putString("github_login", login)
-                            .putBoolean("github_linked", true)
-                            .remove("mcp_token_expires_at")
-                            .apply()
-                        paired = true
-                        webhookStatusKnown = false
-                        pairingSecret = ""
-                        snackbars.showSnackbar("GitHub 账号 @$login 已验证，设备已安全配对。MCP 连接需再次粘贴 PAT 验证。")
-                    }
-                    "claim" -> {
-                        val rotatedDeviceToken = result.deviceToken ?: throw IllegalStateException("Worker 未返回轮换后的设备令牌。")
-                        tokenStore.saveDeviceToken(rotatedDeviceToken)
-                        tokenStore.clearMcpToken()
-                        githubLinked = true
-                        githubLogin = login
-                        mcpTokenExpiresAt = ""
-                        settings.edit()
-                            .putString("github_login", login)
-                            .putBoolean("github_linked", true)
-                            .remove("mcp_token_expires_at")
-                            .apply()
-                        snackbars.showSnackbar("旧设备已绑定 GitHub 账号 @$login；原设备令牌已轮换。请再次粘贴 PAT 登录 MCP。")
-                    }
-                    "mcp" -> {
-                        val newMcpToken = result.mcpToken ?: throw IllegalStateException("Worker 未返回 MCP 令牌。")
-                        val expiry = result.expiresAt ?: throw IllegalStateException("Worker 未返回 MCP 令牌有效期。")
-                        tokenStore.saveMcpToken(newMcpToken)
-                        mcpTokenExpiresAt = expiry
-                        githubLogin = login
-                        settings.edit().putString("github_login", login).putString("mcp_token_expires_at", expiry).apply()
-                        snackbars.showSnackbar("GitHub 账号 @$login 已验证，MCP 令牌已签发，有效期 30 天。")
-                    }
-                    else -> throw IllegalStateException("未知 GitHub 验证模式。")
-                }
-                refreshCounter += 1
-            } catch (cancelled: CancellationException) {
-                throw cancelled
+                val result = CloudApi(workerUrl).pair(deviceId, deviceLabel.ifBlank { "Android 手机" })
+                tokenStore.saveDeviceToken(result.deviceToken)
+                tokenStore.clearMcpToken()
+                deviceId = result.deviceId
+                settings.edit().putString("device_id", result.deviceId).apply()
+                paired = true
+                deviceIdMigrationPending = false
+                pendingOAuthRequests = emptyList()
+                oauthInboxError = null
+                deviceIdMigrationError = null
+                webhookStatusKnown = false
+                snackbars.showSnackbar("设备已配对。请在 ChatGPT 授权页输入 DeviceID，再于此查看并批准请求。")
             } catch (error: Exception) {
-                snackbars.showSnackbar(error.message ?: "GitHub PAT 验证失败，请检查网络后重试。")
+                snackbars.showSnackbar(error.message ?: "设备配对失败，请重试。")
             } finally {
-                githubPat = ""
                 isBusy = false
             }
         }
     }
 
-    fun approveOAuthSession() {
-        val session = oauthSessionId.trim()
+    fun changeDeviceId() {
+        if (isBusy || deviceIdMigrationPending) return
+        val candidate = generateDeviceId()
         val token = tokenStore.readDeviceToken()
-        if (token == null || !Regex("^[0-9a-f-]{36}$", RegexOption.IGNORE_CASE).matches(session)) {
-            scope.launch { snackbars.showSnackbar("请输入浏览器显示的有效 OAuth 会话 ID；不会发送设备令牌给 ChatGPT。") }
+        if (!paired || token == null) {
+            deviceId = candidate
+            settings.edit().putString("device_id", candidate).apply()
+            deviceIdMigrationError = null
             return
         }
+        isBusy = true
         scope.launch {
             try {
-                CloudApi(workerUrl, token).approveOAuthSession(session)
-                oauthSessionId = ""
-                snackbars.showSnackbar("已批准该 OAuth 会话；浏览器将继续完成 GitHub 授权。")
-            } catch (_: Exception) {
-                snackbars.showSnackbar("OAuth 会话批准失败或已过期。")
+                val updatedId = CloudApi(workerUrl, token).updateDeviceId(candidate)
+                deviceId = updatedId
+                settings.edit().putString("device_id", updatedId).apply()
+                deviceIdMigrationError = null
+                snackbars.showSnackbar("设备 ID 已随机更换为 $updatedId。")
+            } catch (error: Exception) {
+                deviceIdMigrationError = "设备 ID 未更改：${error.message ?: "更新失败"}。原 ID 仍保持有效，请重试。"
+                snackbars.showSnackbar(deviceIdMigrationError ?: "设备 ID 更新失败，请重试。")
+            } finally {
+                isBusy = false
+            }
+        }
+    }
+    fun decideOAuthRequest(pending: CloudApi.OAuthDeviceRequest, decision: CloudApi.OAuthDecision) {
+        if (oauthDecisionInFlight != null) return
+        val token = tokenStore.readDeviceToken()
+        if (token == null) {
+            oauthInboxError = "设备令牌不可用，请重新配对。"
+            return
+        }
+        oauthDecisionInFlight = pending.requestId
+        scope.launch {
+            try {
+                CloudApi(workerUrl, token).decideOAuthRequest(pending, decision)
+                pendingOAuthRequests = pendingOAuthRequests.filterNot { it.requestId == pending.requestId }
+                oauthInboxError = null
+                snackbars.showSnackbar(if (decision == CloudApi.OAuthDecision.APPROVE) "已批准来自 ${pending.clientHost} 的登录请求。" else "已拒绝来自 ${pending.clientHost} 的登录请求。")
+                refreshCounter += 1
+            } catch (error: Exception) {
+                oauthInboxError = error.message ?: "请求已失效，请刷新列表。"
+                refreshCounter += 1
+            } finally {
+                if (oauthDecisionInFlight == pending.requestId) oauthDecisionInFlight = null
             }
         }
     }
 
-    LaunchedEffect(voidSessionId, lifecycleOwner, workerUrl) {
-        if (voidSessionId.isNotBlank()) {
-            val deadline = android.os.SystemClock.elapsedRealtime() + 5 * 60_000L
-            while (isActive && android.os.SystemClock.elapsedRealtime() < deadline) {
-                if (voidSessionId.isBlank() || voidStatus?.status == "authenticated") return@LaunchedEffect
-                if (!lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) { delay(500L); continue }
-                val session = voidSessionId
-                runCatching { CloudApi(workerUrl).voidNexusStatus(session) }.onSuccess { status ->
-                    voidStatus = status
-                    when (status.status) {
-                        "authenticated" -> { showVoidConfirm = true; return@onSuccess }
-                        "unlinked" -> { voidSessionId = ""; scope.launch { snackbars.showSnackbar("此 VoidID 尚未绑定 GitHub owner；请先在已配对设备上绑定。") }; return@onSuccess }
-                        "error" -> { voidSessionId = ""; scope.launch { snackbars.showSnackbar("VoidID 登录未完成，请重新开始。") }; return@onSuccess }
-                    }
+    LaunchedEffect(lifecycleOwner, paired, workerUrl, refreshCounter) {
+        if (!paired) {
+            pendingOAuthRequests = emptyList()
+            oauthInboxError = null
+            return@LaunchedEffect
+        }
+        val token = tokenStore.readDeviceToken() ?: return@LaunchedEffect
+        while (isActive) {
+            if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                try {
+                    pendingOAuthRequests = CloudApi(workerUrl, token).pendingOAuthRequests()
+                    oauthInboxError = null
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    oauthInboxError = error.message ?: "无法刷新待批准请求。"
                 }
-                delay(2_000L)
-            }
-            if (voidSessionId.isNotBlank() && voidStatus?.status != "authenticated") {
-                voidSessionId = ""
-                snackbars.showSnackbar("VoidID 登录会话已超时，请重新开始。")
+                delay(10_000L)
+            } else {
+                delay(1_000L)
             }
         }
     }
@@ -739,138 +695,61 @@ private fun CanaryHome() {
                 label = { Text("设备标签") },
                 singleLine = true,
             )
-            OutlinedTextField(
-                value = githubPat,
-                onValueChange = { githubPat = it },
-                modifier = Modifier.fillMaxWidth(),
-                enabled = !isBusy,
-                label = { Text("GitHub PAT（本次验证使用）") },
-                placeholder = { Text("ghp_… 或 github_pat_…") },
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                visualTransformation = PasswordVisualTransformation(),
-                singleLine = true,
-                supportingText = {
-                    Text("建议创建仅含 read:user 权限的 classic PAT。PAT 经 HTTPS 发给当前 Worker 核验后即丢弃；只向你信任的 Worker 粘贴。")
-                },
-            )
-            TextButton(
-                enabled = !isBusy,
-                onClick = {
-                    val tokensUrl = Uri.parse("https://github.com/settings/tokens/new?scopes=read:user&description=CanaryMCP%20Android")
-                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, tokensUrl)) }
-                        .onFailure { scope.launch { snackbars.showSnackbar("无法打开 GitHub PAT 创建页面。") } }
-                },
-            ) { Text("在 GitHub 创建 PAT（read:user）") }
+            Text("设备 ID：$deviceId", style = MaterialTheme.typography.titleMedium)
+            Text("这是浏览器授权时输入的 6 位 RFC4648 Base32 公共 ID；它不是设备令牌。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            OutlinedButton(onClick = { changeDeviceId() }, enabled = !isBusy && !deviceIdMigrationPending, modifier = Modifier.fillMaxWidth()) {
+                Text(when { deviceIdMigrationPending -> "正在同步旧版 DeviceID…"; isBusy && paired -> "正在更新设备 ID…"; else -> "随机更换 DeviceID" })
+            }
+            if (deviceIdMigrationPending) Text("正在使用现有设备令牌把旧版 ID 更新为上方六位 Base32 ID；本地设置和令牌会保留。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            deviceIdMigrationError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
             if (!paired) {
-                OutlinedTextField(
-                    value = pairingSecret,
-                    onValueChange = { pairingSecret = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    label = { Text("配对密钥") },
-                    visualTransformation = PasswordVisualTransformation(),
-                    singleLine = true,
-                    supportingText = { Text("配对密钥与 GitHub PAT 都需要通过；Worker 会核对 GitHub 数值账号 ID。只向你信任的 Worker 地址发送密钥。") },
-                )
+                Text("先使用此 Worker 和设备 ID 完成配对；之后在 ChatGPT OAuth 授权页输入此 ID。待批准请求和六位一次性数字码会显示在手机上，只有明确批准后授权才会继续。此流程不需要 GitHub PAT 或用户输入的固定配对密钥。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Button(
-                    onClick = {
-                        if (workerUrl.isBlank() || pairingSecret.isBlank()) {
-                            scope.launch { snackbars.showSnackbar("请填写 Worker 地址和配对密钥。") }
-                        } else {
-                            submitGitHubPat("pair", githubPat, pairingSecretValue = pairingSecret)
-                        }
-                    },
-                    enabled = !isBusy && githubPat.isNotBlank(),
+                    onClick = { pairDevice() },
+                    enabled = !isBusy && workerUrl.isNotBlank() && validDeviceId(deviceId),
                     modifier = Modifier.fillMaxWidth(),
-                ) { Text(if (isBusy) "正在验证 PAT…" else "验证 PAT 并配对设备") }
-                if (voidProvider != null) {
-                    OutlinedButton(
-                        onClick = { startVoidPair() },
-                        enabled = !isBusy && voidSessionId.isBlank(),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) { Text("使用 VoidID 登录") }
-                    Text("如果该 VoidID 尚未绑定 GitHub，请先用 GitHub PAT 配对；已绑定后才能创建此设备。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
+                ) { Text(if (isBusy) "正在配对…" else "使用 DeviceID 配对 Worker") }
             } else {
                 Card(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("已配对", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
                         Text("设备：${deviceLabel.ifBlank { "Android 手机" }}")
                         if (deviceId.isNotBlank()) {
-                            Text("设备 ID：${deviceId.take(8)}…", style = MaterialTheme.typography.bodySmall)
+                            Text("设备 ID：$deviceId", style = MaterialTheme.typography.bodySmall)
                             OutlinedButton(onClick = {
                                 val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                 clipboard.setPrimaryClip(ClipData.newPlainText("CanaryMCP device ID", deviceId))
                                 Toast.makeText(context, "设备 ID 已复制；它不是访问令牌。", Toast.LENGTH_SHORT).show()
-                            }) { Text("复制完整设备 ID") }
+                            }, enabled = !deviceIdMigrationPending) { Text("复制完整设备 ID") }
                         }
                         Text("MCP 地址：${workerUrl.trimEnd('/')}/mcp", style = MaterialTheme.typography.bodySmall)
-                        OutlinedTextField(
-                            value = oauthSessionId,
-                            onValueChange = { oauthSessionId = it.take(64) },
-                            modifier = Modifier.fillMaxWidth(),
-                            label = { Text("ChatGPT OAuth 会话 ID（可选）") },
-                            supportingText = { Text("从浏览器授权页复制会话 ID 后批准；不会把设备访问令牌交给 ChatGPT。") },
-                            singleLine = true,
-                        )
-                        OutlinedButton(onClick = { approveOAuthSession() }, enabled = !isBusy && oauthSessionId.isNotBlank(), modifier = Modifier.fillMaxWidth()) {
-                            Text("批准 ChatGPT OAuth 会话")
+                        Text("待批准的登录请求", style = MaterialTheme.typography.titleMedium)
+                        Text("核对请求来源与六位一次性数字码；点击明确批准或拒绝。拒绝或不操作都不会授权 ChatGPT。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        oauthInboxError?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
+                        if (pendingOAuthRequests.isEmpty()) {
+                            Text(if (oauthInboxError == null) "当前没有待批准请求。" else "暂时无法刷新请求列表；恢复连接后会自动重试。", style = MaterialTheme.typography.bodySmall)
                         }
-                        if (!githubLinked) {
-                            Text("此设备来自旧版配对；GitHub 绑定前，云端访问会保持关闭。认领成功后旧设备令牌立即轮换。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                            OutlinedButton(
-                                onClick = {
-                                    val token = tokenStore.readDeviceToken()
-                                    if (token == null) scope.launch { snackbars.showSnackbar("设备令牌不可用，请重新配对。") }
-                                    else submitGitHubPat("claim", githubPat, existingDeviceToken = token)
-                                },
-                                enabled = !isBusy && githubPat.isNotBlank(),
-                                modifier = Modifier.fillMaxWidth(),
-                            ) { Text(if (isBusy) "正在验证 PAT…" else "验证 PAT 并认领旧设备") }
-                        } else {
-                            Text("GitHub 已验证：@${githubLogin.ifBlank { "已绑定账号" }}", style = MaterialTheme.typography.bodySmall)
-                            if (voidProvider != null) {
-                                OutlinedButton(onClick = { startVoidLink() }, enabled = !isBusy && voidSessionId.isBlank() && githubPat.isNotBlank(), modifier = Modifier.fillMaxWidth()) {
-                                    Text(if (isBusy) "正在启动 VoidID 登录…" else "绑定 VoidID（需先填写 GitHub PAT）")
+                        pendingOAuthRequests.forEach { pending ->
+                            Card(Modifier.fillMaxWidth()) {
+                                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text("来源域名：${pending.clientHost}", style = MaterialTheme.typography.bodyMedium)
+                                    Text("六位一次性数字码", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text(pending.code, style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.primary)
+                                    Text("到期时间：${pending.expiresAt}", style = MaterialTheme.typography.bodySmall)
+                                    Button(
+                                        onClick = { decideOAuthRequest(pending, CloudApi.OAuthDecision.APPROVE) },
+                                        enabled = oauthDecisionInFlight == null,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) { Text(if (oauthDecisionInFlight == pending.requestId) "正在提交…" else "明确批准此登录请求") }
+                                    OutlinedButton(
+                                        onClick = { decideOAuthRequest(pending, CloudApi.OAuthDecision.REJECT) },
+                                        enabled = oauthDecisionInFlight == null,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) { Text("拒绝此登录请求") }
                                 }
                             }
-                            Button(
-                                onClick = {
-                                    val token = tokenStore.readDeviceToken()
-                                    if (token == null) scope.launch { snackbars.showSnackbar("设备令牌不可用，请重新配对。") }
-                                    else submitGitHubPat("mcp", githubPat, existingDeviceToken = token)
-                                },
-                                enabled = !isBusy && githubPat.isNotBlank(),
-                                modifier = Modifier.fillMaxWidth(),
-                            ) { Text(if (isBusy) "正在验证 PAT…" else if (mcpTokenValid) "验证 PAT 并轮换 MCP 令牌" else "验证 PAT 并生成 MCP 令牌") }
-                            if (mcpTokenValid) {
-                                Text("MCP 令牌有效至：$mcpTokenExpiresAt", style = MaterialTheme.typography.bodySmall)
-                            } else {
-                                Text("MCP 访问需再次验证此设备绑定账号的 GitHub PAT；新令牌有效期 30 天。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(enabled = mcpTokenValid, onClick = {
-                                val token = tokenStore.readMcpToken()
-                                if (token == null) {
-                                    scope.launch { snackbars.showSnackbar("请先完成 MCP GitHub 登录。") }
-                                } else {
-                                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    clipboard.setPrimaryClip(ClipData.newPlainText("CanaryMCP MCP bearer token", token))
-                                    val copiedFingerprint = sha256Fingerprint(token)
-                                    Handler(Looper.getMainLooper()).postDelayed({
-                                        val currentText = runCatching {
-                                            clipboard.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()
-                                        }.getOrNull()
-                                        if (currentText != null && sha256Fingerprint(currentText) == copiedFingerprint) {
-                                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) clipboard.clearPrimaryClip()
-                                            else clipboard.setPrimaryClip(ClipData.newPlainText("", ""))
-                                        }
-                                    }, 60_000)
-                                    Toast.makeText(context, "MCP 令牌已复制，1 分钟后尝试自动清除；请勿分享给不受信任的服务。", Toast.LENGTH_LONG).show()
-                                }
-                            }) { Text("复制 MCP 令牌") }
-                            OutlinedButton(onClick = { askRevoke = true }) { Text("撤销设备") }
-                        }
+                        OutlinedButton(onClick = { askRevoke = true }, modifier = Modifier.fillMaxWidth()) { Text("撤销设备") }
                     }
                 }
             }
@@ -1339,61 +1218,6 @@ private fun CanaryHome() {
         }
     }
 
-    if (showVoidConfirm && voidStatus != null) {
-        val status = voidStatus!!
-        AlertDialog(
-            onDismissRequest = { },
-            title = { Text(if (voidPairingMode) "确认使用 VoidID 配对设备" else "确认绑定 VoidID") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("VoidID subject：${status.subject ?: "未提供"}")
-                    Text("VoidID 邮箱：${status.email ?: "未提供"}")
-                    Text("GitHub：@${status.githubLogin ?: githubLogin.ifBlank { "未提供" }}")
-                    Text("邮箱仅供你核对，绝不用于匹配或合并身份。只有点按确认才会关联；取消不会改变任何绑定。", style = MaterialTheme.typography.bodySmall)
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    if (voidConfirmBusy) return@TextButton
-                    voidConfirmBusy = true
-                    val session = voidSessionId
-                    val secret = if (voidPairingMode) pairingSecret else null
-                    scope.launch {
-                        try {
-                            val response = CloudApi(workerUrl, tokenStore.readDeviceToken()).voidNexusConfirm(session, true, secret)
-                            if (voidPairingMode) {
-                                val newToken = response.optString("deviceToken").takeIf { it.isNotBlank() } ?: throw IllegalStateException("Worker 未返回设备令牌。")
-                                val newId = response.optString("deviceId").takeIf { it.isNotBlank() } ?: throw IllegalStateException("Worker 未返回设备 ID。")
-                                tokenStore.saveDeviceToken(newToken)
-                                tokenStore.clearMcpToken()
-                                deviceId = newId
-                                githubLogin = response.optJSONObject("githubUser")?.optString("login").orEmpty()
-                                githubLinked = true
-                                paired = true
-                                settings.edit().putString("device_id", newId).putString("github_login", githubLogin).putBoolean("github_linked", true).remove("mcp_token_expires_at").apply()
-                                pairingSecret = ""
-                            }
-                            snackbars.showSnackbar(if (voidPairingMode) "VoidID 已绑定到 GitHub owner，设备已配对。" else "VoidID 已绑定；GitHub owner、设备令牌和 MCP 令牌未改变。")
-                        } catch (_: Exception) { snackbars.showSnackbar("VoidID 绑定确认失败，请重试。") }
-                        finally { showVoidConfirm = false; voidSessionId = ""; voidStatus = null; voidConfirmBusy = false }
-                    }
-                }, enabled = !voidConfirmBusy) { Text(if (voidConfirmBusy) "正在确认…" else "确认关联") }
-            },
-            dismissButton = {
-                TextButton(onClick = {
-                    if (voidConfirmBusy) return@TextButton
-                    voidConfirmBusy = true
-                    val session = voidSessionId
-                    val secret = if (voidPairingMode) pairingSecret else null
-                    scope.launch {
-                        try { runCatching { CloudApi(workerUrl, tokenStore.readDeviceToken()).voidNexusConfirm(session, false, secret) } }
-                        finally { showVoidConfirm = false; voidSessionId = ""; voidStatus = null; voidConfirmBusy = false }
-                    }
-                }, enabled = !voidConfirmBusy) { Text("取消") }
-            },
-        )
-    }
-
     if (showPrivacy) {
         AlertDialog(
             onDismissRequest = { showPrivacy = false },
@@ -1408,7 +1232,7 @@ private fun CanaryHome() {
                     Text("短信读取和发送分别开关；“始终审批”下逐次确认，“自动允许”下无需 App 确认。短信正文会经配对 Worker 返回给 MCP。读取需要默认短信角色和 READ_SMS（系统可能拒绝；CanaryMCP 不是完整短信/MMS 客户端）；发送可能产生运营商费用。")
                     Text("设备摘要不含系统唯一标识；网络摘要不含 SSID/IP/MAC；存储空间按 64 MiB 粗略取整。上传仅由“同步已授权数据”触发；D1 每类只保留最新快照并在七天后清理。")
                     Text("Webhook 默认关闭。启用后，AI 只能向你明确配置的 HTTPS 目标发送短文本，不能选择目标或读取配置密钥，也不会自动附带设备上下文；你可停用并删除目标与投递历史。")
-                    Text("Android 配对和 MCP 访问分别要求 GitHub 登录；Worker 只允许配置的 GitHub 数值账号 ID，并且不会把 GitHub access token 发给 App 或 MCP。设备令牌与 30 天 MCP 令牌分开保存，均由 Android Keystore 加密；MCP 只能排队有限动作，实际执行始终受本机开关、系统选择器/权限和审批模式约束。撤销设备会清空本机授权开关并请求删除云端设备数据。")
+                    Text("设备配对使用六位 Base32 DeviceID；ChatGPT OAuth 授权会在手机待批准列表显示请求来源和六位一次性数字码，必须由你明确批准。配对不要求 GitHub PAT 或可复用的用户配对密钥。设备令牌由 Android Keystore 加密保存；MCP 只能排队有限动作，实际执行始终受本机开关、系统选择器/权限和审批模式约束。撤销设备会清空本机授权开关并请求删除云端设备数据。")
                     Text("无障碍服务使用涉及敏感屏幕内容和手势；短信权限与默认短信角色也受系统/应用商店政策限制。CanaryMCP 不是完整短信/MMS 客户端，公开分发资格尚未确定。")
                 }
             },
@@ -1509,9 +1333,6 @@ private fun CanaryHome() {
                                 .putBoolean("webhook_enabled", false)
                                 .apply()
                             deviceId = ""
-                            githubLinked = false
-                            githubLogin = ""
-                            mcpTokenExpiresAt = ""
                             webhookUrl = ""
                             webhookSigningSecret = ""
                             webhookConfigured = false
@@ -1556,11 +1377,6 @@ private fun hasAnyLocationPermission(context: Context): Boolean =
 
 private fun hasFineLocationPermission(context: Context): Boolean =
     ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
-
-private fun sha256Fingerprint(value: String): String = MessageDigest.getInstance("SHA-256")
-    .digest(value.toByteArray(Charsets.UTF_8))
-    .joinToString("") { byte -> (byte.toInt() and 0xff).toString(16).padStart(2, '0') }
-
 
 private const val MAX_SELECTED_FILE_BYTES = 12 * 1024
 private const val MAX_WRITTEN_FILE_BYTES = 4_000
