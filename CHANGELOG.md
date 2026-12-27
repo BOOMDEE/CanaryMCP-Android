@@ -1,9 +1,10 @@
 # CanaryMCP Android Changelog
 
-## 0.4.0 (versionCode 5) — Unreleased candidate
+## 0.4.5 (versionCode 6) — Release candidate
 
-- Uses a six-character Base32 DeviceID for pairing, with an in-app action to randomly regenerate it.
-- Adds an OAuth request inbox that displays the requesting source and six-digit one-time code, and requires explicit approval or rejection on the paired phone.
-- Removes GitHub PAT and identity-provider sign-in as prerequisites for the new device authorization flow. Self-hosted Workers can restrict registration with the `WHITELIST` Worker Secret.
-- Preserves the existing application ID, signing identity, stored device credentials, SharedPreferences, and Android Keystore data migration behavior.
-- This is a locally signed candidate APK for review. It is not published as a GitHub Release.
+- Adds authorized screen captures stored in the private Cloudflare R2 bucket and returns the capture URI to the client.
+- Adds bounded tap and gesture-path actions through the phone-side action queue, under the existing local approval mode.
+- Improves visibility and completion reporting for pending phone approvals.
+- Preserves the existing application ID, release signing identity, stored device credentials, SharedPreferences, and Android Keystore migration behavior.
+- Accessibility remains user-controlled; this update does not automatically revoke or disable the service.
+- The signed APK is a candidate for review and is not published as a GitHub Release.

@@ -27,7 +27,7 @@ CanaryMCP Android 是连接 CanaryMCP Cloudflare Worker 与 Remote MCP 的 Andro
 | `v0.2.1` | 2026-11-15 03:20 | `CanaryMCP-v0.2.1.apk` |
 | `v0.3.0` | 2026-12-13 10:45 | `CanaryMCP-Android-v0.3.0-candidate.apk` |
 
-> 当前源码包含 `v0.4.0`（versionCode `5`）的本地签名候选构建，尚未发布到 GitHub Releases。
+> 当前源码版本为 `v0.4.5`（versionCode `6`）；此 APK 是候选构建，尚未发布到 GitHub Releases。
 
 迁移保留了对应版本的 Android 源码历史和 APK 文件。各 Release 说明标明原始发布时间；附件按原始二进制迁移。版本校验值：
 
@@ -71,7 +71,7 @@ Download signed APKs from [GitHub Releases](https://github.com/BOOMDEE/CanaryMCP
 | `v0.2.1` | 2026-11-15 03:20 | `CanaryMCP-v0.2.1.apk` |
 | `v0.3.0` | 2026-12-13 10:45 | `CanaryMCP-Android-v0.3.0-candidate.apk` |
 
-> The current source contains a locally signed candidate build for `v0.4.0` (versionCode `5`); it has not been published to GitHub Releases.
+> The current source targets `v0.4.5` (versionCode `6`); this APK is a candidate and has not been published to GitHub Releases.
 
 The corresponding Android source history and APK files were migrated. Release notes record the original publication times; APK binaries were transferred unchanged. SHA-256 checksums:
 
