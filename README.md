@@ -26,13 +26,15 @@ CanaryMCP Android 是连接 CanaryMCP Cloudflare Worker 与 Remote MCP 的 Andro
 | `v0.2.0` | 2026-11-14 10:06 | 无。原始 Release 未包含 APK。 |
 | `v0.2.1` | 2026-11-15 03:20 | `CanaryMCP-v0.2.1.apk` |
 | `v0.3.0` | 2026-12-13 10:45 | `CanaryMCP-Android-v0.3.0-candidate.apk` |
+| `v0.4.5` | 2026-12-27 14:15 | [`app-release.apk`](https://github.com/BOOMDEE/CanaryMCP-Android/releases/download/v0.4.5/app-release.apk) |
 
-> 当前源码版本为 `v0.4.5`（versionCode `6`）；此 APK 是候选构建，尚未发布到 GitHub Releases。
+> 当前源码版本为 `v0.4.5`（versionCode `6`）；签名 APK 已作为 [GitHub Release v0.4.5](https://github.com/BOOMDEE/CanaryMCP-Android/releases/tag/v0.4.5) 发布。
 
 迁移保留了对应版本的 Android 源码历史和 APK 文件。各 Release 说明标明原始发布时间；附件按原始二进制迁移。版本校验值：
 
 - `CanaryMCP-v0.2.1.apk` — SHA-256 `03f8e9343a14df4b7a757cfe2fabf9e8548db272fd1f6c15f3e8ccfc8aa53da8`
 - `CanaryMCP-Android-v0.3.0-candidate.apk` — SHA-256 `d60ade2bafa486004e7b137d7aa8264c499166777ed4d501d4ba7c72e4354da7`
+- `app-release.apk` (v0.4.5) — SHA-256 `976f092e4ddf54936162d12dc370eb00d26402ca30023cce327df6cc19aacfee`
 
 ### 本地构建
 
@@ -70,13 +72,15 @@ Download signed APKs from [GitHub Releases](https://github.com/BOOMDEE/CanaryMCP
 | `v0.2.0` | 2026-11-14 10:06 | None; the original release did not include an APK. |
 | `v0.2.1` | 2026-11-15 03:20 | `CanaryMCP-v0.2.1.apk` |
 | `v0.3.0` | 2026-12-13 10:45 | `CanaryMCP-Android-v0.3.0-candidate.apk` |
+| `v0.4.5` | 2026-12-27 14:15 | [`app-release.apk`](https://github.com/BOOMDEE/CanaryMCP-Android/releases/download/v0.4.5/app-release.apk) |
 
-> The current source targets `v0.4.5` (versionCode `6`); this APK is a candidate and has not been published to GitHub Releases.
+> The current source targets `v0.4.5` (versionCode `6`); the signed APK is published as [GitHub Release v0.4.5](https://github.com/BOOMDEE/CanaryMCP-Android/releases/tag/v0.4.5).
 
 The corresponding Android source history and APK files were migrated. Release notes record the original publication times; APK binaries were transferred unchanged. SHA-256 checksums:
 
 - `CanaryMCP-v0.2.1.apk` — `03f8e9343a14df4b7a757cfe2fabf9e8548db272fd1f6c15f3e8ccfc8aa53da8`
 - `CanaryMCP-Android-v0.3.0-candidate.apk` — `d60ade2bafa486004e7b137d7aa8264c499166777ed4d501d4ba7c72e4354da7`
+- `app-release.apk` (v0.4.5) — `976f092e4ddf54936162d12dc370eb00d26402ca30023cce327df6cc19aacfee`
 
 ### Build locally
 
